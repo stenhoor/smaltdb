@@ -231,6 +231,8 @@ describe('rows made and deleted again before their tables are written', () => {
   const make = (db: Database, n: number, labels: string[]): number[] => write(db, p.graphCreate('g', numbers(n), [{ labels, props: map('i', id) }])).rows.map((r) => r[1] as number);
   const drop = (db: Database, ids: number[]): unknown => write(db, p.graphDelete('g', p.values(ids.map((i) => [p.lit(i)]), ['int']), [{ node: id }], { detach: true })).graph;
   const ALL = ['Person', 'City', 'Town'];
+  /** How many nodes the graph's writer holds as made ahead of its tables (`DirectGraph.nodesMade`). */
+  const madeAhead = (db: Database): number => (db as unknown as { directs: Map<string, { d: { nodesMade: unknown[] } | null }> }).directs.get('g')!.d!.nodesMade.length;
 
   it('a log whose every entry is of a node that is gone again is emptied when the delete commits', () => {
     const db = three();
@@ -255,8 +257,10 @@ describe('rows made and deleted again before their tables are written', () => {
     for (let round = 0; round < 30; round++) {
       const made = make(db, 7, round % 2 === 0 ? ALL : ['City']);
       expect(propsOf(db, made[3]!)).toEqual([[{ i: 3 }]]);
+      expect(madeAhead(db)).toBe(7);
       drop(db, made);
-      expect(pending(db).count).toBe(0);
+      // Nothing is kept of them: no entry, and no node in the writer's list of those it made.
+      expect([pending(db).count, madeAhead(db)]).toEqual([0, 0]);
     }
     expect(tables(db)).toEqual({ nodes: [], labels: [], knows: [], likes: [] });
     db.graphIndexState.check();
