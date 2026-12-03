@@ -87,7 +87,7 @@ class Entry {
     readonly id: number,
     /** A relationship's start, or a label. */
     readonly a: number | string,
-    /** A relationship's end. */
+    /** A relationship's end. For the delete of a node its table never had (`kills`): how many label entries went with it. */
     readonly b: number,
     /** The row's props. A new row's are its last, once the log was made its net effect (`GraphPending.compact`). */
     public props: Uint8Array | null,
@@ -187,6 +187,14 @@ export class GraphPending {
   private guarded: BTree[] = [];
   /** How many entries are deletes of rows the tables never had (`Entry.kills`). */
   private killed = 0;
+  /**
+   * How many entries are known to be of rows the tables never had and that are gone again: for each such delete, the
+   * delete itself, the entry it killed and, for a node, the entries of the labels that went with it. Never more
+   * than there are: where it is the log's length, every entry is one of them, and the log is emptied with none of
+   * them read (`commit`). Rows whose entries are not all counted (a label taken from a node and given back, props set
+   * again) are found by `sweep`, which reads the log.
+   */
+  private dead = 0;
   /** How long the log was when it was last made its net effect. */
   private compacted = 0;
   /**
@@ -262,7 +270,10 @@ export class GraphPending {
   /** @internal A change of `d`, made in its index. */
   push(d: DirectGraph, e: Entry): void {
     this.ops.push(e);
-    if (e.kills !== null) this.killed++;
+    if (e.kills !== null) {
+      this.killed++;
+      this.dead += e.k === NODE_DEL ? 2 + e.b : 2;
+    }
     if (!this.open.has(d.key)) this.open.set(d.key, d);
   }
 
@@ -387,6 +398,25 @@ export class GraphPending {
     this.ops = next;
     this.committed = next.length;
     this.killed = 0;
+    this.dead = 0;
+    this.holders = null;
+    this.epoch++;
+  }
+
+  /**
+   * The log emptied, as `sweep` leaves it where every entry is of a row the tables never had and that is gone again:
+   * no table is behind any more. Called where `sweep` is.
+   */
+  private empty(): void {
+    for (const d of this.open.values()) {
+      d.swept();
+      d.left(false, false, () => false);
+    }
+    this.open.clear();
+    this.ops = [];
+    this.committed = 0;
+    this.killed = 0;
+    this.dead = 0;
     this.holders = null;
     this.epoch++;
   }
@@ -439,6 +469,7 @@ export class GraphPending {
     this.ops = next;
     this.committed = this.compacted = next.length;
     this.killed = 0;
+    this.dead = 0;
     this.holders = null;
     this.epoch++;
   }
@@ -583,11 +614,16 @@ export class GraphPending {
     if (this.settled > 0) {
       this.epoch++;
       this.holders = null;
+      // Entries leave the log, and those counted as dead may be among them.
+      this.dead = 0;
       from = 0;
     }
     if (this.settled === this.ops.length) this.ops.length = 0;
     else if (this.settled > 0) this.ops.splice(0, this.settled);
     this.settled = 0;
+    // Every entry is of a row the tables never had and that is gone again (nodes made and deleted, with their
+    // labels): the log is empty, and none of it is read to find that out.
+    if (this.dead > 0 && this.dead === this.ops.length) return this.empty();
     const back = this.ops.length > from && this.fold(from);
     this.committed = this.ops.length;
     // Rows made and deleted again, or set again and again, would make the log longer for ever. The first are swept
@@ -672,6 +708,7 @@ export class GraphPending {
       if (e.kills === null) continue;
       e.kills.k = e.k === NODE_DEL ? NODE_ADD : EDGE_ADD;
       this.killed--;
+      this.dead -= e.k === NODE_DEL ? 2 + e.b : 2;
     }
     this.ops.length = length;
     this.settled = settled;
@@ -949,7 +986,8 @@ export class DirectGraph {
       this.labelsAhead.n -= had;
       made.k = DEAD;
       this.nodes.maps!.forget(id);
-      this.log(NODE_DEL, 0, id, 0, 0, null, made);
+      // The delete says how many label entries went with the node (`GraphPending.dead`).
+      this.log(NODE_DEL, 0, id, 0, had, null, made);
       return 1;
     }
     for (const label of labels.labelsOf(id)) {
