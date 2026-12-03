@@ -1125,8 +1125,10 @@ describe('expressions that hold no nested plan', () => {
     const computed = p.graphSet('g', ids, [{ node: num, kind: 'property', key: 'c', value: any(p.call('mul', [num, p.param(0, 'int')], 'int')) }]);
     expect([compiles(() => write(db, computed, [2])), compiles(() => write(db, computed, [3]))]).toEqual([1, 0]);
     expect(compiles(() => write(db, p.graphSet('g', ids, [{ node: num, kind: 'property', key: 'd', value: any(p.param(0, 'int')) }]), [4]))).toBe(0);
-    // A stage no row reaches compiles nothing.
-    expect(compiles(() => write(db, p.graphSet('g', p.filter(ids, p.call('cmp_lt', [num, p.lit(0)], 'bool')), [{ node: num, kind: 'property', key: 'e', value: any(p.call('mul', [num, p.param(0, 'int')], 'int')) }]), [5]))).toBe(0);
+    // A stage no row reaches compiles nothing: a write's values, and a projection above a write.
+    const none = p.filter(ids, p.call('cmp_lt', [num, p.lit(0)], 'bool'));
+    expect(compiles(() => write(db, p.graphSet('g', none, [{ node: num, kind: 'property', key: 'e', value: any(p.call('mul', [num, p.param(0, 'int')], 'int')) }]), [5]))).toBe(0);
+    expect(compiles(() => write(db, p.project(p.graphCreate('g', none, [{ labels: [] }]), [p.call('mul', [num, p.param(0, 'int')], 'int')]), [5]))).toBe(0);
     // An expression that holds a plan is run as one, for each row.
     expect(plansRun(db, () => write(db, node(planned), [7]))).toBeGreaterThan(0);
     expect(plansRun(db, () => write(db, p.limit(p.project(p.graphCreate('g', many, [{ labels: [] }]), [planned(p.call('mul', [num, num], 'int'), 'int')]), 1000)))).toBeGreaterThanOrEqual(50);
