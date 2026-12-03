@@ -828,6 +828,7 @@ bar is 1.00x). A range is the lowest and the highest of a series' turns, `main` 
 | Rows set again and again keep one entry each in the log | [#311](https://github.com/stenhoor/smaltdb/pull/311) | Setting 1,000 properties, statements that differ: 1.17x to 1.22x and 1.09x to 1.12x with a parameter, 1.51x to 1.57x and 1.31x to 1.38x with a literal |
 | An ORDER BY without a LIMIT is read in order where that costs less | [#312](https://github.com/stenhoor/smaltdb/pull/312) | Deleting 1,000 nodes alone, a parameter that differs: 1.14x to 1.18x and 1.02x to 1.08x. With the same text: seek by name 0.26x to 0.28x and 0.23x to 0.24x, a small label's nodes 0.49x to 0.51x and 0.41x to 0.42x |
 | A graph's next ids are read from its tables' ends only when a page was changed | [#313](https://github.com/stenhoor/smaltdb/pull/313) | Creating 1 node, statements that differ: 1.11x to 1.18x and 0.88x to 0.96x with a parameter, 1.28x to 1.45x and 1.12x to 1.19x with a literal |
+| A write's expressions over its row are compiled as expressions, with no plan run | The pull request that adds this row | Creating 1 node, statements that differ: 0.84x to 0.91x and 0.71x to 0.75x with a parameter, 1.05x to 1.09x and 0.91x to 0.96x with a literal |
 
 1. **The log's entries are made by a constructor** (`exec/graph-pending.ts`, `Entry`). An entry of the log of rows the
    index holds ahead of the tables was an object written out where it is logged. In smaltcy's benchmark of statements
@@ -1026,3 +1027,69 @@ bar is 1.00x). A range is the lowest and the highest of a series' turns, `main` 
    a literal). Creating 1 relationship, which asks for a node's id and a relationship's rowid, had ranges that overlap
    (0.85x to 1.09x and 0.81x to 0.88x with a literal, 0.70x to 0.83x and 0.68x to 0.74x with a parameter). Creating 1
    node is the first write the benchmark runs, and with a literal it is still over the bar.
+9. **A write's expressions over its row are compiled as expressions, with no plan run** (`exec/graph-write.ts`,
+   `RowProgram`, `GraphWrite.computing` and `query`; `database.ts`, the host's `compute`). Change 4 took the internal
+   plan away from a stage that only picks. A stage that computes still ran one: its rows went into a plan as a source,
+   the plan's program ran, and its rows were read back. Expressions that hold no nested plan are now compiled the way
+   an index's expressions are compiled over its table's row (`Planner.compileAt`): once, when a row first reaches
+   them, into functions over registers that hold the statement's parameters and then the row's values. That covers a
+   projection between a plan's writes, and the values a write computes ahead of its rows (a new node's property map,
+   the value of a SET). An expression that holds a plan (a subquery, `exists`) is computed by a plan as before, and
+   so is one that reads a column the write itself makes. Two more stages have nothing left to run a plan for. Rows
+   written out in a plan with nothing to compute, such as the one empty row under a `CREATE` with no input, are made
+   where they are read. And the value of a SET that only picks (a parameter, a column) is taken as it is: it was
+   wrapped in a CASE that leaves it out for a NULL node, which made it something to compute, and the item is skipped
+   at a NULL node before its value is read. Counted on the engine's runner of internal plans, a statement of
+   smaltcy's each, the second time it runs (the delete the first: its second finds nothing):
+
+   | Statement | `main` | The change |
+   |---|---|---|
+   | `CREATE (:Bench {i: $i})` | 2 | 0 |
+   | `UNWIND range($from, $to) AS i CREATE (:Bench {i: i})` | 2 | 1 |
+   | `MATCH (a:Person {name: $name}) CREATE (a)-[:BENCH]->(:Bench {i: $i})` | 3 | 1 |
+   | `MATCH (p:Person) WITH p LIMIT 100 CREATE (p)-[:BENCH]->(:Bench {i: $i})` | 3 | 1 |
+   | `MATCH (p:Person {name: $name}) SET p.bench = $i` | 2 | 1 |
+   | `MATCH (p:Person) WITH p LIMIT 100 SET p.bench = $i` | 2 | 1 |
+   | `MERGE (p:Person {name: $name})` | 2 | 1 |
+   | `UNWIND range($from, $to) AS i MERGE (:Bench {i: i})` | 2 | 2 |
+   | `MATCH (n:Bench {i: $i}) DETACH DELETE n` | 1 | 1 |
+
+   The plan left in each is the one that reads the statement's rows (for a MERGE, the one that looks its pattern up;
+   the MERGE of many rows keeps both). Measured with `main` at `1a995ea` and smaltcy's `main` (`54dedc2`), four turns
+   each way for the statements that differ and for the writes with the same text, three for the reads. This series
+   and the ones after it were taken on another machine than those above (an Intel Xeon at 2.30 GHz, 4 cores), so its
+   column for `main` is not the column of the change in the record before:
+
+   | Creating 1 node | `main` | The change | smaltdb's own time (ms), `main` and the change |
+   |---|---|---|---|
+   | A parameter that differs | 0.84x to 0.91x | 0.71x to 0.75x | 0.009 to 0.012, 0.007 to 0.008 |
+   | A literal that differs | 1.05x to 1.09x | 0.91x to 0.96x | 0.011 to 0.015, 0.010 to 0.011 |
+   | The same text every run | 0.60x to 0.70x | 0.59x to 0.65x | 0.004 to 0.005, 0.003 to 0.005 |
+
+   Creating 1 node is under the bar in all three. Of the series' 74 lines twelve had ranges apart. Eight were lower:
+   the first two of the table; creating 1,000 nodes with a parameter (0.84x to 0.94x and 0.77x to 0.82x); setting 1
+   property by name with the same text (0.38x to 0.39x and 0.32x to 0.35x) and with a literal (0.81x to 0.84x and
+   0.72x to 0.80x); creating 1,000 relationships with the same text (0.55x to 0.64x and 0.49x to 0.54x); and two
+   reads with the same text (3 hops, all relationships), which run none of the changed code. Four were higher:
+   deleting 1,000 nodes with the same text (1.11x to 1.14x and 1.15x to 1.27x), whose one plan is the same, and three
+   reads (1 hop with a direction and the same text, 3 hops with a direction and a parameter, a shortest path that
+   finds none with a parameter). All four overlapped when they were run again, four turns each way: the writes with
+   the same text (deleting 1,000 nodes 1.13x to 1.30x and 1.02x to 1.28x), then the statements that differ and the
+   reads (0.22x to 0.27x and 0.20x to 0.23x, 0.20x to 0.27x and 0.21x to 0.22x, 0.18x to 0.23x and 0.19x to 0.24x).
+   In that second run of the statements that differ, creating 1 node was apart again (0.86x to 0.96x and 0.72x to
+   0.79x with a parameter, 1.02x to 1.10x and 0.91x to 0.97x with a literal), and setting 1,000 properties was apart
+   and lower (1.18x to 1.27x and 1.05x to 1.12x with a parameter, 1.22x to 1.25x and 1.10x to 1.19x with a literal),
+   where its ranges had overlapped in the series (0.98x to 1.23x and 1.04x to 1.16x, 1.09x to 1.23x and 1.05x to
+   1.17x). So that statement was also run alone, twelve turns each way, `main` and the change one after the other in
+   each turn:
+
+   | Setting 1,000 properties alone | `main` | The change | Turns in which the change read lower | smaltdb's own time (ms), the medians |
+   |---|---|---|---|---|
+   | The same text every run | 0.96x to 1.19x, median 1.08x | 0.86x to 1.05x, median 0.94x | 12 of 12 | 0.554, 0.482 |
+   | A parameter that differs | 1.04x to 1.25x, median 1.13x | 0.95x to 1.13x, median 1.06x | 11 of 12 | 0.755, 0.663 |
+   | A literal that differs | 1.03x to 1.18x, median 1.13x | 1.01x to 1.15x, median 1.09x | 8 of 12 | 0.740, 0.746 |
+
+   Over the bar in the series with this change: setting 1,000 properties with statements that differ (1.04x to 1.16x
+   with a parameter, 1.05x to 1.17x with a literal) and deleting 1,000 nodes (1.15x to 1.27x with the same text, 1.16x
+   to 1.36x with a parameter, 1.15x to 1.36x with a literal). Merging a node that exists, with a literal, is at it
+   (0.83x to 1.00x). The other 68 lines are under it.
