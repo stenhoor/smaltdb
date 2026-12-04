@@ -15,7 +15,7 @@
  */
 
 import { type SqlValue, TypedValue } from '../values.js';
-import { type MapCompare, mapProbe } from './nested-ops.js';
+import { type MapCompare, PROBE_FAILS, PROBE_OPEN, mapProbe, mapVerdict } from './nested-ops.js';
 
 const PAGE_BITS = 12;
 const PAGE = 1 << PAGE_BITS;
@@ -25,6 +25,12 @@ const UNKNOWN = -1;
 const NULL_PROPS = -2;
 /** A row deleted in the index whose table still has it. */
 const GONE = -3;
+
+/** What `GraphProps.verdict` says of a row. */
+export const ROW_UNKNOWN = 0;
+export const ROW_OUT = 1;
+export const ROW_ASK = 2;
+export const ROW_IN = 3;
 
 /** A props value the maps can hold: a map's bytes as a row stores them, or NULL. */
 export const holdable = (v: SqlValue): v is Uint8Array | null => v === null || (v instanceof Uint8Array && !(v instanceof TypedValue));
@@ -128,6 +134,32 @@ export class GraphProps {
       if (!mapProbe(buf, s, e, x.key, x.op, x.lit)) return true;
     }
     return false;
+  }
+
+  /**
+   * What the maps say of a row and `checks`, each a condition a plan's conjunct needs to be true of its props:
+   * `ROW_UNKNOWN` for a row not known (its reader reads the table), `ROW_OUT` for one that is gone, or whose props
+   * fail a check (NULL props fail every one), `ROW_ASK` for one whose conjuncts must be asked, and `ROW_IN`, where
+   * each check is all of its conjunct (`whole`) and every one holds, for a row that passes them all: no conjunct
+   * need run for it. The map is read where it lies, with no copy.
+   */
+  verdict(rowid: number, checks: readonly PropsCheck[], whole: boolean): number {
+    const page = rowid >>> PAGE_BITS;
+    const p = this.page(page);
+    if (p === undefined || this.closed) return ROW_UNKNOWN;
+    const i = rowid & MASK;
+    const s = p[i]!;
+    if (s < 0) return s === UNKNOWN ? ROW_UNKNOWN : s === GONE || checks.length > 0 ? ROW_OUT : whole ? ROW_IN : ROW_ASK;
+    const e = this.ends[page]![i]!;
+    const buf = this.buf;
+    let v = whole ? ROW_IN : ROW_ASK;
+    for (let c = 0; c < checks.length; c++) {
+      const x = checks[c]!;
+      const t = mapVerdict(buf, s, e, x.key, x.op, x.lit);
+      if (t === PROBE_FAILS) return ROW_OUT;
+      if (t === PROBE_OPEN) v = ROW_ASK;
+    }
+    return v;
   }
 
   /**

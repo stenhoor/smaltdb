@@ -20,7 +20,7 @@ import type { GraphLabels } from './graph-labels.js';
 import type { GraphProps } from './graph-props.js';
 import { PATHS_FUNCTION } from './plan-normalize.js';
 import type { GraphLists } from './graph-lists.js';
-import { GraphIndexScan, GraphLabelEntries, GraphLabelScan, GraphNodeScan } from './graph-scan.js';
+import { GraphIndexScan, GraphLabelEntries, GraphLabelRows, GraphLabelScan, GraphNodeScan } from './graph-scan.js';
 import { type RelationshipKey, type RelationshipLists, type RelationshipType, RelationshipsScan } from './graph-relationships.js';
 import { relationshipEdges } from './plan-normalize.js';
 import { Collation, type SqlValue, normalizeInt } from '../values.js';
@@ -38,7 +38,7 @@ import {
   comparisonConverters,
 } from './expr.js';
 import { type AggregateState, type FunctionContext, aggregateFunctions, scalarFunctions } from './functions.js';
-import { type ColumnarHelpers, type FusedAggSpec, type FusedHelpers, type PipelineSource, codegenEnabled, generateFusedAggregate, generateGroupAggregate, generateScanFilter, mapKeyConditions } from './codegen.js';
+import { type ColumnarHelpers, type FusedAggSpec, type FusedHelpers, type PipelineSource, codegenEnabled, generateFusedAggregate, generateGroupAggregate, generateScanFilter, mapKeyDeciders } from './codegen.js';
 import { CODEGEN_HELPERS_FOR_FUSION } from './expr.js';
 import { getMeta, isFlattened, isOpaque, setMeta } from './sql-meta.js';
 import { type CompareOp, traitsOf, withoutComparisonConversion } from './traits.js';
@@ -1518,8 +1518,8 @@ export class Planner {
         const innerRegs = (): number[] => this.sourceRegs(src);
         const rest = isLeft ? onInfos.filter((c) => !c.placed) : [];
         if (method === 'inl') {
-          if (!isLeft) this.checkLabelNodes(root, leaf, local, scope, ctx);
-          root = new NestedLoopJoin(root, leaf, isLeft, innerRegs, this.andAll(rest, ctx));
+          const join = new NestedLoopJoin(root, leaf, isLeft, innerRegs, this.andAll(rest, ctx));
+          root = (isLeft ? null : this.labelRows(join, local, scope, ctx)) ?? join;
           rest.forEach((c) => (c.placed = true));
         } else {
           const eqs = candidates.filter((c) => !c.placed && c.deps!.size > 1);
@@ -1560,26 +1560,42 @@ export class Planner {
   }
 
   /**
-   * A label's nodes read from the graph's index (`outer`, the one source placed so far), each then found by that
-   * node as its rowid in its node table, through the index's property maps (`inner`, under the filters of the
-   * conjuncts `local`), in an inner join: the label's scan is told the node table's scan, and that one the conditions
-   * the conjuncts need of the row's props (the one map its plan reads), so a node whose props rule it out is not
-   * given, and the node table's scan is not opened for it (`GraphLabelEntries.rows`).
+   * A label's nodes read from the graph's index (`join.outer`, the one source placed so far), each then found by that
+   * node as its rowid in its node table, through the index's property maps (`join.inner`, under the filters of the
+   * conjuncts `local`), in an inner join: the two scans run as one (`GraphLabelRows`), or null where the join is not
+   * that. The node table's scan is told the conditions the conjuncts need of the row's props (not those they need of
+   * another map: a conjunct may read one of an enclosing query's row), and the label's scan that scan, so a node whose
+   * props rule it out is not given, and the node table's scan is not opened for it, where the two run as the join too
+   * (`GraphLabelEntries.rows`).
    */
-  private checkLabelNodes(outer: Operator, inner: Operator, local: ConjunctInfo[], scope: Scope, ctx: FunctionContext): void {
-    if (!(outer instanceof GraphLabelEntries)) return;
-    let scan = inner;
-    while (scan instanceof Filter) scan = scan.child;
+  private labelRows(join: NestedLoopJoin, local: ConjunctInfo[], scope: Scope, ctx: FunctionContext): GraphLabelRows | null {
+    const outer = join.outer;
+    if (!(outer instanceof GraphLabelEntries)) return null;
+    let scan = join.inner;
+    const preds: Fn[] = [];
+    const uses: ColumnUse[] = [];
+    for (; scan instanceof Filter; scan = scan.child) {
+      preds.unshift(scan.pred);
+      if (scan.use !== null) uses.push(scan.use);
+    }
     // The key is the entry's node itself: the label's scan gives the rowid asked for.
-    if (!(scan instanceof GraphNodeScan) || scan.keyExpr?.k !== 'slot' || this.slotSource(scan.keyExpr.reg, scope)?.col !== outer.nodeCol) return;
+    if (!(scan instanceof GraphNodeScan) || scan.keyExpr?.k !== 'slot' || this.slotSource(scan.keyExpr.reg, scope)?.col !== outer.nodeCol) return null;
+    // The register the conjuncts read the row's props from (their filters are compiled): -1 where none reads them.
+    const read = scan.access.decode;
+    let propsReg = -1;
+    for (let i = 0; i < read.length; i += 2) if (read[i] === scan.propsCol) propsReg = read[i + 1]!;
     // Nothing is compiled to run: the conjuncts' filters read the props already.
+    let whole: boolean;
     this.dryCompile++;
     try {
-      scan.conditions = mapKeyConditions(local.map((c) => c.bound), pipelineCompiler(ctx));
+      const d = mapKeyDeciders(local.map((c) => c.bound), propsReg, pipelineCompiler(ctx));
+      scan.conditions = d.conditions;
+      whole = d.whole;
     } finally {
       this.dryCompile--;
     }
     if (scan.conditions.length > 0) outer.rows = scan;
+    return new GraphLabelRows(join, outer, scan, preds, whole, uses);
   }
 
   private andAll(conjs: ConjunctInfo[], ctx: FunctionContext): Fn | undefined {

@@ -13,11 +13,11 @@ import { ROWID_KEY_SIZE, writeRowidKey } from '../storage/key-codec.js';
 import type { SqlValue } from '../values.js';
 import type { BoundExpr } from '../plan/expr.js';
 import type { MapCondition } from './codegen.js';
-import { CODEGEN_HELPERS_FOR_FUSION, type Fn } from './expr.js';
+import { CODEGEN_HELPERS_FOR_FUSION, type Fn, isTrue } from './expr.js';
 import { type GraphLabels, type LabelNodes, LABEL_PAGE_WORD_BITS } from './graph-labels.js';
 import { type GraphLists, ListCursor } from './graph-lists.js';
-import { type GraphProps, type PropsCheck, holdable } from './graph-props.js';
-import { type ExecState, type IndexScan, type Operator, RowidLookup, type TableAccess, rowidProbe } from './operators.js';
+import { type GraphProps, type PropsCheck, ROW_ASK, ROW_OUT, ROW_UNKNOWN, holdable } from './graph-props.js';
+import { type ColumnUse, type ExecState, type IndexScan, type NestedLoopJoin, type Operator, RowidLookup, type TableAccess, rowidProbe } from './operators.js';
 
 export class GraphIndexScan implements Operator {
   readonly children: Operator[] = [];
@@ -243,10 +243,13 @@ export class GraphLabelEntries implements Operator {
   private nodeReg = -1;
   private labelReg = -1;
   private label = '';
-  /** The label's set, the word the scan is at (counted from the first page's first), and the bit of it it goes on from. */
-  private set: LabelNodes | undefined;
-  private word = -1;
-  private from = 32;
+  /**
+   * The label's set, the word the scan is at (counted from the first page's first), and the bit of it it goes on from.
+   * `GraphLabelRows` walks the set from here too.
+   */
+  set: LabelNodes | undefined;
+  word = -1;
+  from = 32;
   /**
    * The scan that finds each node given here in its node table, by this node as its rowid, in an inner join of the
    * two (set by the planner): a node that scan says cannot pass the plan's conditions on its props is not given.
@@ -272,7 +275,17 @@ export class GraphLabelEntries implements Operator {
   }
 
   open(r: SqlValue[]): void {
+    if (this.begin(r)) this.ruledOut = this.rows === null ? null : this.rows.ruledOut(r);
+    else this.fallback.open(r);
+  }
+
+  /**
+   * The walk of the label's set starts, where the sets can answer: false where they can't (the index's own scan
+   * runs, once it is opened). No node is ruled out by its props until `open` says so.
+   */
+  begin(r: SqlValue[]): boolean {
     this.r = r;
+    this.ruledOut = null;
     if (this.covered === undefined) {
       const a = this.access;
       this.covered = a.rowidReg < 0;
@@ -286,10 +299,7 @@ export class GraphLabelEntries implements Operator {
       this.labels = this.source();
     }
     const labels = this.covered ? this.labels : null;
-    if (labels === null) {
-      this.fallback.open(r);
-      return;
-    }
+    if (labels === null) return false;
     const label = this.labelKey.convert(this.labelKey.value(r));
     // A label that is not text is in no entry.
     this.set = typeof label === 'string' ? labels.setOf(label) : undefined;
@@ -299,7 +309,13 @@ export class GraphLabelEntries implements Operator {
       this.word = (this.set.first >> 5) - 1;
       this.from = 32;
     }
-    this.ruledOut = this.rows === null ? null : this.rows.ruledOut(r);
+    return true;
+  }
+
+  /** The entry of `node` in the label the walk is of, into the registers the plan reads it from. */
+  give(node: number): void {
+    if (this.nodeReg >= 0) this.r[this.nodeReg] = node;
+    if (this.labelReg >= 0) this.r[this.labelReg] = this.label;
   }
 
   next(): boolean {
@@ -375,7 +391,7 @@ export class GraphNodeScan implements Operator {
   /** The table's rowid lookup for the same key: what runs for a row the maps don't know. */
   readonly fallback: RowidLookup;
   /**
-   * Conditions on keys of the row's props that the plan's conjuncts on it need to be true (`mapKeyConditions`,
+   * Conditions on keys of the row's props that the plan's conjuncts on it need to be true (`mapKeyDeciders`,
    * codegen.ts), set by the planner for the scan that gives this one its rowids (`GraphLabelEntries.rows`).
    */
   conditions: readonly MapCondition[] = [];
@@ -413,7 +429,7 @@ export class GraphNodeScan implements Operator {
   }
 
   /** The maps, where they can answer: asked for once per execution. */
-  private held(): GraphProps | null {
+  held(): GraphProps | null {
     if (!this.ready) this.prepare();
     if (!this.inMemory) return null;
     if (this.epoch !== this.state.epoch) {
@@ -433,8 +449,37 @@ export class GraphNodeScan implements Operator {
   ruledOut(r: SqlValue[]): ((rowid: number) => boolean) | null {
     const maps = this.held();
     if (maps === null) return null;
-    const checks = this.conditions.map((c): PropsCheck => ({ key: c.key, op: c.op, lit: c.param ? CODEGEN_HELPERS_FOR_FUSION.probeValue(r[c.param.index]!, c.param.numbers, c.param.text) : c.lit }));
+    const checks = this.checks(r);
     return (rowid) => maps.rulesOut(rowid, checks);
+  }
+
+  /** `conditions` as the maps check them: a parameter a condition compares with has its value of this execution (`r`). */
+  checks(r: SqlValue[]): PropsCheck[] {
+    return this.conditions.map((c): PropsCheck => ({ key: c.key, op: c.op, lit: c.param ? CODEGEN_HELPERS_FOR_FUSION.probeValue(r[c.param.index]!, c.param.numbers, c.param.text) : c.lit }));
+  }
+
+  /**
+   * For a reader that finds the rows itself (`GraphLabelRows`): the row `rowid`, of which the maps know nothing,
+   * read from the table into the registers as `next` gives one, and told to the maps. Its props, or undefined where
+   * the table has no such row.
+   */
+  learn(rowid: number, r: SqlValue[]): SqlValue | undefined {
+    this.keyValue = rowid;
+    this.fallback.trusted = true;
+    this.fallback.open(r);
+    if (!this.fallback.next()) return undefined;
+    const props = this.propsReg >= 0 ? r[this.propsReg]! : this.fallback.column(this.propsCol);
+    if (holdable(props)) this.maps!.set(rowid, props);
+    return props;
+  }
+
+  /** For the same reader: the rowid of a row the maps know, into the registers the plan reads it from. */
+  giveRowid(rowid: number, r: SqlValue[]): void {
+    const a = this.access;
+    if (a.rowidReg >= 0) {
+      r[a.rowidReg] = rowid;
+      for (const x of a.extraRowidRegs) r[x] = rowid;
+    }
   }
 
   open(r: SqlValue[]): void {
@@ -506,5 +551,129 @@ export class GraphNodeScan implements Operator {
 
   close(): void {
     this.fallback.close();
+  }
+}
+
+/**
+ * A label's nodes, each with its row of the node table: the inner join of a label's entries read from the graph's
+ * index (`GraphLabelEntries`) with the node table read by each entry's node as its rowid through the index's property
+ * maps (`GraphNodeScan`, under the filters of the plan's conjuncts on the row), as one walk of the label's set. For
+ * each node of the set the maps say what its props are to the conjuncts (`GraphProps.verdict`): a node they rule out
+ * is passed over, and a row is given with neither scan opened for it. Where every conjunct is decided by a condition
+ * on a key of the props (`whole`), a row whose conditions all hold is given with no conjunct asked, and its props are
+ * copied out of the maps only where something else in the plan reads them; any other row the maps know is given its
+ * props, and the conjuncts are asked. A row the maps don't know is read from the table by the node scan's lookup,
+ * which tells them, and the conjuncts are asked of it.
+ *
+ * It runs as the join of the two scans where the index cannot answer one of them (asked each time it opens), and
+ * while EXPLAIN ANALYZE counts what each scan does (`observed`). The rows are the same either way.
+ */
+export class GraphLabelRows implements Operator {
+  readonly kind = 'NESTED LOOP JOIN';
+  readonly detail = '';
+  readonly children: Operator[];
+  /** Set while EXPLAIN ANALYZE counts each operator's opens and rows: the two scans then run as the join's. */
+  observed = false;
+  private r!: SqlValue[];
+  /** The node table's maps, while the walk runs here; null while the join runs. */
+  private maps: GraphProps | null = null;
+  private checks: readonly PropsCheck[] = [];
+  /**
+   * The register the props are read from by whatever reads them (-1: nothing does), and whether something other than
+   * the conjuncts does, so every row given has them there.
+   */
+  private propsReg = -2;
+  private always = false;
+
+  constructor(
+    /** The join of the two scans: what runs where the index cannot answer. */
+    readonly join: NestedLoopJoin,
+    readonly entries: GraphLabelEntries,
+    readonly scan: GraphNodeScan,
+    /** The plan's conjuncts on the node's row, as the filters over its scan ask them. */
+    readonly preds: readonly Fn[],
+    /** Whether each conjunct is decided by its one condition among the scan's (`mapKeyDeciders`, codegen.ts). */
+    readonly whole: boolean,
+    /** The conjuncts' readers of the row's columns (`Filter.use`). */
+    readonly uses: readonly ColumnUse[],
+  ) {
+    this.children = join.children;
+  }
+
+  open(r: SqlValue[]): void {
+    this.r = r;
+    const maps = this.observed ? null : this.scan.held();
+    if (maps === null || !this.entries.begin(r)) {
+      this.maps = null;
+      this.join.open(r);
+      return;
+    }
+    this.maps = maps;
+    this.checks = this.scan.checks(r);
+    if (this.propsReg === -2) {
+      // Once: what the plan reads of the row is known by now (`GraphNodeScan.prepare`).
+      const a = this.scan.access;
+      this.propsReg = -1;
+      for (let i = 0; i < a.decode.length; i += 2) if (a.decode[i] === this.scan.propsCol) this.propsReg = a.decode[i + 1]!;
+      this.always = a.neededBesides(this.scan.propsCol, this.uses);
+    }
+  }
+
+  next(): boolean {
+    const maps = this.maps;
+    if (maps === null) return this.join.next();
+    const e = this.entries;
+    const set = e.set;
+    if (set === undefined) return false;
+    const r = this.r;
+    const scan = this.scan;
+    const checks = this.checks;
+    const whole = this.whole;
+    const propsReg = this.propsReg;
+    // The walk of `GraphLabelEntries.next`, with the row of each node found here.
+    const pages = set.pages;
+    const inPage = (1 << LABEL_PAGE_WORD_BITS) - 1;
+    let word = e.word;
+    let page = pages[word >> LABEL_PAGE_WORD_BITS];
+    const end = set.last >> 5;
+    let bits = page === undefined || e.from > 31 ? 0 : page[word & inPage]! & (-1 << e.from);
+    for (;;) {
+      while (bits === 0) {
+        if (++word > end) return (e.set = undefined), false;
+        page = pages[word >> LABEL_PAGE_WORD_BITS];
+        if (page === undefined) word |= inPage;
+        else bits = page[word & inPage]!;
+      }
+      const b = 31 - Math.clz32(bits & -bits);
+      bits &= bits - 1;
+      const node = word * 32 + b;
+      let v = maps.verdict(node, checks, whole);
+      if (v === ROW_OUT) continue;
+      e.give(node);
+      if (v === ROW_UNKNOWN) {
+        const props = scan.learn(node, r);
+        if (props === undefined) continue;
+        if (propsReg >= 0) r[propsReg] = props;
+        v = ROW_ASK;
+      } else {
+        scan.giveRowid(node, r);
+        if (propsReg >= 0 && (v === ROW_ASK || this.always)) r[propsReg] = maps.get(node)!;
+      }
+      if (v === ROW_ASK && !this.passes(r)) continue;
+      e.word = word;
+      e.from = b + 1;
+      return true;
+    }
+  }
+
+  /** Whether the row in the registers passes every conjunct. */
+  private passes(r: SqlValue[]): boolean {
+    const preds = this.preds;
+    for (let i = 0; i < preds.length; i++) if (!isTrue(preds[i]!(r))) return false;
+    return true;
+  }
+
+  close(): void {
+    this.join.close();
   }
 }

@@ -32,6 +32,11 @@ export interface Operator {
    */
   readonly kind?: string;
   readonly children: Operator[];
+  /**
+   * For an operator that does its children's work itself where it can (`GraphLabelRows`): set by EXPLAIN ANALYZE
+   * while it counts each operator's opens and rows, so the children run and are counted.
+   */
+  observed?: boolean;
 }
 
 /** Per-execution state shared by a statement's operators. */
@@ -104,6 +109,18 @@ export class TableAccess {
     const uses = this.maybe.get(col);
     if (uses === undefined) return false;
     for (const u of uses) if (!u.gone && !this.own.has(u)) return true;
+    return false;
+  }
+
+  /**
+   * `needed`, were the readers `uses` gone too: for a scan that answers them itself for some rows and fills the
+   * column's register for the others, whoever else reads it.
+   */
+  neededBesides(col: number, uses: readonly ColumnUse[]): boolean {
+    if (this.always.has(col)) return true;
+    const all = this.maybe.get(col);
+    if (all === undefined) return false;
+    for (const u of all) if (!u.gone && !this.own.has(u) && !uses.includes(u)) return true;
     return false;
   }
 
@@ -2658,6 +2675,11 @@ export function explainAnalyze(root: Operator, r: SqlValue[], estimates: WeakMap
       delete (o as Partial<typeof o>).open;
       delete (o as Partial<typeof o>).next;
     });
+    // An operator that does its children's work itself where it can lets them do it while they are counted.
+    if (op.observed === false) {
+      op.observed = true;
+      restore.push(() => (op.observed = false));
+    }
     for (const c of op.children) walk(c, row.id);
   };
   walk(root, 0);
