@@ -1518,7 +1518,7 @@ export class Planner {
         const innerRegs = (): number[] => this.sourceRegs(src);
         const rest = isLeft ? onInfos.filter((c) => !c.placed) : [];
         if (method === 'inl') {
-          const join = new NestedLoopJoin(root, leaf, isLeft, innerRegs, this.andAll(rest, ctx));
+          const join: NestedLoopJoin = new NestedLoopJoin(root, leaf, isLeft, innerRegs, this.andAll(rest, ctx));
           root = (isLeft ? null : this.labelRows(join, local, scope, ctx)) ?? join;
           rest.forEach((c) => (c.placed = true));
         } else {
