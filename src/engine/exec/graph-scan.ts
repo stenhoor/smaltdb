@@ -456,9 +456,18 @@ export class GraphNodeScan implements Operator {
     return (rowid) => maps.rulesOut(rowid, checks);
   }
 
-  /** `conditions` as the maps check them: a parameter a condition compares with has its value of this execution (`r`). */
-  checks(r: SqlValue[]): PropsCheck[] {
-    return this.conditions.map((c): PropsCheck => ({ key: c.key, op: c.op, lit: c.param ? CODEGEN_HELPERS_FOR_FUSION.probeValue(r[c.param.index]!, c.param.numbers, c.param.text) : c.lit }));
+  /**
+   * `conditions` as the maps check them, a chain from the first (`PropsCheck`), or null where there is none: a
+   * parameter a condition compares with has its value of this execution (`r`).
+   */
+  checks(r: SqlValue[]): PropsCheck | null {
+    const conditions = this.conditions;
+    let first: PropsCheck | null = null;
+    for (let i = conditions.length - 1; i >= 0; i--) {
+      const c = conditions[i]!;
+      first = { key: c.key, op: c.op, lit: c.param ? CODEGEN_HELPERS_FOR_FUSION.probeValue(r[c.param.index]!, c.param.numbers, c.param.text) : c.lit, next: first };
+    }
+    return first;
   }
 
   /**
@@ -580,7 +589,7 @@ export class GraphLabelRows implements Operator {
   private r!: SqlValue[];
   /** The node table's maps, while the walk runs here; null while the join runs. */
   private maps: GraphProps | null = null;
-  private checks: readonly PropsCheck[] = [];
+  private checks: PropsCheck | null = null;
   /**
    * Whether something other than the conjuncts reads the row's props, so every row given has them in their register
    * (`GraphNodeScan.propsReg`). Null until the walk first opens: what the plan reads of the row is known by then.

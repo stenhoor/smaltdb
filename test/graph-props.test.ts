@@ -20,6 +20,9 @@ import { MemoryVfs } from '../src/engine/vfs/memory.js';
 
 const M = 'map<text, any>' as PlanType;
 type Props = Record<string, unknown> | null;
+/** A condition as a test writes it, and conditions as the maps take them: a chain from the first, null for none. */
+type Check = Omit<PropsCheck, 'next'>;
+const chain = (...checks: Check[]): PropsCheck | null => checks.reduceRight<PropsCheck | null>((next, c) => ({ ...c, next }), null);
 
 const statement = (db: Database, s: Record<string, unknown>) => db.queryPlan(s as unknown as PlanStatementInput);
 const schema = (db: Database, op: Record<string, unknown>): void => void statement(db, { kind: 'schema', op });
@@ -207,7 +210,7 @@ describe('property maps', () => {
     // A gone row is known (its table is not read for it), has no props, and passes no condition.
     expect([m.gone(1), m.gone(7), m.gone(2), m.gone(3), m.gone(5000)]).toEqual([true, true, false, false, false]);
     expect([m.known(1), m.known(7), m.get(1), m.get(7), m.rows]).toEqual([true, true, undefined, undefined, 1]);
-    expect([m.rulesOut(1, []), m.rulesOut(7, []), m.rulesOut(3, [])]).toEqual([true, true, false]);
+    expect([m.rulesOut(1, null), m.rulesOut(7, null), m.rulesOut(3, null)]).toEqual([true, true, false]);
     const all: number[] = [];
     m.forEach((rowid) => void all.push(rowid));
     expect(all).toEqual([2]);
@@ -250,29 +253,29 @@ describe('property maps', () => {
   it("check a known row's map where it lies, and rule out no row they do not know", () => {
     const m = new GraphProps();
     const key = (k: string): Uint8Array => encodeKey([k]);
-    const is = (k: string, v: number | string): PropsCheck => ({ key: key(k), op: MapCompare.Eq, lit: encodeKey([v]) });
-    const has = (k: string): PropsCheck => ({ key: key(k), op: MapCompare.None, lit: null });
+    const is = (k: string, v: number | string): Check => ({ key: key(k), op: MapCompare.Eq, lit: encodeKey([v]) });
+    const has = (k: string): Check => ({ key: key(k), op: MapCompare.None, lit: null });
     m.set(1, encodeKey(['age', 30, 'name', 'Ada']));
     m.set(2, encodeKey(['age', 31]));
     m.set(3, null);
     m.set(4, new Uint8Array(0));
     m.set(4096, encodeKey(['name', 'Bo']));
     // A row is ruled out when its map fails a check: a key it lacks, or a value of the literal's kind that differs.
-    expect([1, 2, 4, 4096].map((row) => m.rulesOut(row, [is('age', 30)]))).toEqual([false, true, true, true]);
-    expect([1, 2, 4, 4096].map((row) => m.rulesOut(row, [has('name')]))).toEqual([false, true, true, false]);
-    expect([m.rulesOut(1, [is('age', 30), is('name', 'Ada')]), m.rulesOut(1, [is('age', 30), is('name', 'Bo')]), m.rulesOut(1, [is('name', 'Bo'), is('age', 30)])]).toEqual([false, true, true]);
+    expect([1, 2, 4, 4096].map((row) => m.rulesOut(row, chain(is('age', 30))))).toEqual([false, true, true, true]);
+    expect([1, 2, 4, 4096].map((row) => m.rulesOut(row, chain(has('name'))))).toEqual([false, true, true, false]);
+    expect([m.rulesOut(1, chain(is('age', 30), is('name', 'Ada'))), m.rulesOut(1, chain(is('age', 30), is('name', 'Bo'))), m.rulesOut(1, chain(is('name', 'Bo'), is('age', 30)))]).toEqual([false, true, true]);
     // A value of another kind than the literal's is left to the conjunct. No check rules nothing out.
-    expect([m.rulesOut(1, [is('age', '30')]), m.rulesOut(1, []), m.rulesOut(2, [])]).toEqual([false, false, false]);
+    expect([m.rulesOut(1, chain(is('age', '30'))), m.rulesOut(1, null), m.rulesOut(2, null)]).toEqual([false, false, false]);
     // A row with no props passes no condition on a key; a row not known is never ruled out.
-    expect([m.rulesOut(3, [has('age')]), m.rulesOut(3, [])]).toEqual([true, true]);
-    expect([0, 5, 4095, 4097, 9000, 2 ** 31 - 1].map((row) => m.rulesOut(row, [is('age', 30)]))).toEqual([false, false, false, false, false, false]);
+    expect([m.rulesOut(3, chain(has('age'))), m.rulesOut(3, null)]).toEqual([true, true]);
+    expect([0, 5, 4095, 4097, 9000, 2 ** 31 - 1].map((row) => m.rulesOut(row, chain(is('age', 30))))).toEqual([false, false, false, false, false, false]);
     // A changed row is checked on its new map, wherever the buffer was written again; a forgotten one is not known.
     for (let round = 0; round < 300; round++) m.set(2, encodeKey(['age', round, 'pad', 'x'.repeat(50)]));
-    expect([m.rulesOut(2, [is('age', 299)]), m.rulesOut(2, [is('age', 31)]), m.rulesOut(1, [is('age', 30)]), m.rulesOut(4096, [has('name')])]).toEqual([false, true, false, false]);
+    expect([m.rulesOut(2, chain(is('age', 299))), m.rulesOut(2, chain(is('age', 31))), m.rulesOut(1, chain(is('age', 30))), m.rulesOut(4096, chain(has('name')))]).toEqual([false, true, false, false]);
     m.forget(1);
-    expect(m.rulesOut(1, [is('age', 31)])).toBe(false);
+    expect(m.rulesOut(1, chain(is('age', 31)))).toBe(false);
     m.closed = true;
-    expect([m.rulesOut(2, [is('age', 31)]), m.rulesOut(3, [has('age')])]).toEqual([false, false]);
+    expect([m.rulesOut(2, chain(is('age', 31))), m.rulesOut(3, chain(has('age')))]).toEqual([false, false]);
   });
 
   it('say when they take more memory, and know no row once they are let go', () => {

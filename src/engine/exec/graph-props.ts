@@ -35,11 +35,23 @@ export const ROW_IN = 3;
 /** A props value the maps can hold: a map's bytes as a row stores them, or NULL. */
 export const holdable = (v: SqlValue): v is Uint8Array | null => v === null || (v instanceof Uint8Array && !(v instanceof TypedValue));
 
-/** A condition on one key of a row's props, as `mapProbe` (nested-ops.ts) checks it on a map's bytes. */
+/**
+ * A condition on one key of a row's props, as `mapProbe` (nested-ops.ts) checks it on a map's bytes, and the one
+ * asked after it (`next`, null after the last): a plan's conditions are a chain from the first, and none is null.
+ *
+ * A chain, where an array would do, for what V8 makes of an array: one that `map` returns has holey elements when the
+ * function that called `map` is optimized and packed ones when it is not, and an empty one differs from both, so the
+ * conditions came as arrays of four hidden classes. `rulesOut` and `verdict` are optimized for the classes they have
+ * seen, with the scan that calls them, and each new one drops that code (a bailout, `wrong map`): the scan then runs
+ * at half its speed or less until it is optimized again, which takes milliseconds (measured: 70 to over 200 reads of
+ * a label of 440 nodes). The objects of a chain are all made by one literal (`GraphNodeScan.checks`), and have one
+ * class.
+ */
 export interface PropsCheck {
   readonly key: Uint8Array;
   readonly op: MapCompare;
   readonly lit: Uint8Array | null;
+  readonly next: PropsCheck | null;
 }
 
 export class GraphProps {
@@ -120,7 +132,7 @@ export class GraphProps {
    * and has NULL props, or a map that fails one, or is gone. The map is read where it lies, with no copy. False for a
    * row not known: its reader reads the table.
    */
-  rulesOut(rowid: number, checks: readonly PropsCheck[]): boolean {
+  rulesOut(rowid: number, checks: PropsCheck | null): boolean {
     const page = rowid >>> PAGE_BITS;
     const p = this.page(page);
     if (p === undefined || this.closed) return false;
@@ -129,8 +141,7 @@ export class GraphProps {
     if (s < 0) return s !== UNKNOWN;
     const e = this.ends[page]![i]!;
     const buf = this.buf;
-    for (let c = 0; c < checks.length; c++) {
-      const x = checks[c]!;
+    for (let x = checks; x !== null; x = x.next) {
       if (!mapProbe(buf, s, e, x.key, x.op, x.lit)) return true;
     }
     return false;
@@ -143,18 +154,17 @@ export class GraphProps {
    * each check is all of its conjunct (`whole`) and every one holds, for a row that passes them all: no conjunct
    * need run for it. The map is read where it lies, with no copy.
    */
-  verdict(rowid: number, checks: readonly PropsCheck[], whole: boolean): number {
+  verdict(rowid: number, checks: PropsCheck | null, whole: boolean): number {
     const page = rowid >>> PAGE_BITS;
     const p = this.page(page);
     if (p === undefined || this.closed) return ROW_UNKNOWN;
     const i = rowid & MASK;
     const s = p[i]!;
-    if (s < 0) return s === UNKNOWN ? ROW_UNKNOWN : s === GONE || checks.length > 0 ? ROW_OUT : whole ? ROW_IN : ROW_ASK;
+    if (s < 0) return s === UNKNOWN ? ROW_UNKNOWN : s === GONE || checks !== null ? ROW_OUT : whole ? ROW_IN : ROW_ASK;
     const e = this.ends[page]![i]!;
     const buf = this.buf;
     let v = whole ? ROW_IN : ROW_ASK;
-    for (let c = 0; c < checks.length; c++) {
-      const x = checks[c]!;
+    for (let x = checks; x !== null; x = x.next) {
       const t = mapVerdict(buf, s, e, x.key, x.op, x.lit);
       if (t === PROBE_FAILS) return ROW_OUT;
       if (t === PROBE_OPEN) v = ROW_ASK;
