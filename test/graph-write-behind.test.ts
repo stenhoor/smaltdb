@@ -214,6 +214,181 @@ describe('where the writes land', () => {
   });
 });
 
+describe('rows made and deleted again before their tables are written', () => {
+  // Their entries are counted as they are logged (`GraphPending.dead`): where every entry of the log is one of them
+  // when a transaction commits, the log is emptied with none of it read. Where one is not, the log is left to the
+  // sweep, which reads it.
+  const TOWN = [{ label: 'Town', table: 'l_town' }];
+  /** A graph with a third label, and nothing ahead of its tables: the first node went to make the label. */
+  const three = (): Database => {
+    const db = graph();
+    write(db, p.graphCreate('g', one, [{ labels: ['Town'] }], [], TOWN));
+    write(db, p.graphDelete('g', one, [{ node: p.lit(0) }]));
+    expect([nodes(db), pending(db).count]).toEqual([[], 0]);
+    return db;
+  };
+  /** `n` nodes with these labels and their number as `i`, made in the index: their ids. */
+  const make = (db: Database, n: number, labels: string[]): number[] => write(db, p.graphCreate('g', numbers(n), [{ labels, props: map('i', id) }])).rows.map((r) => r[1] as number);
+  const drop = (db: Database, ids: number[]): unknown => write(db, p.graphDelete('g', p.values(ids.map((i) => [p.lit(i)]), ['int']), [{ node: id }], { detach: true })).graph;
+  const ALL = ['Person', 'City', 'Town'];
+  /** How many nodes the graph's writer holds as made ahead of its tables (`DirectGraph.nodesMade`). */
+  const madeAhead = (db: Database): number => (db as unknown as { directs: Map<string, { d: { nodesMade: unknown[] } | null }> }).directs.get('g')!.d!.nodesMade.length;
+
+  it('a log whose every entry is of a node that is gone again is emptied when the delete commits', () => {
+    const db = three();
+    const settles = pending(db).settles;
+    const made = make(db, 20, ALL);
+    // A node and three label entries each.
+    expect(pending(db).count).toBe(80);
+    expect(drop(db, made)).toMatchObject({ nodesDeleted: 20 });
+    // 100 entries, 20 of them deletes. A sweep is for a log a quarter of which is deletes, and this one is a fifth:
+    // it is empty because every entry is counted as gone.
+    expect([pending(db).count, pending(db).settles]).toEqual([0, settles]);
+    // No table is behind: a read of each from its B+tree writes nothing.
+    expect([tables(db), db.query('SELECT count(*) FROM l_town').rows, pending(db).settles]).toEqual([{ nodes: [], labels: [], knows: [], likes: [] }, [[0]], settles]);
+    db.graphIndexState.check();
+    // An id is not given again, and the graph is written as before.
+    expect(make(db, 2, ['Town'])).toEqual([21, 22]);
+    expect(tables(db)).toMatchObject({ nodes: [[21, { i: 0 }], [22, { i: 1 }]], labels: [[21, 'Town'], [22, 'Town']] });
+  });
+
+  it('again and again, with nothing left each time', () => {
+    const db = three();
+    for (let round = 0; round < 30; round++) {
+      const made = make(db, 7, round % 2 === 0 ? ALL : ['City']);
+      expect(propsOf(db, made[3]!)).toEqual([[{ i: 3 }]]);
+      expect(madeAhead(db)).toBe(7);
+      drop(db, made);
+      // Nothing is kept of them: no entry, and no node in the writer's list of those it made.
+      expect([pending(db).count, madeAhead(db)]).toEqual([0, 0]);
+    }
+    expect(tables(db)).toEqual({ nodes: [], labels: [], knows: [], likes: [] });
+    db.graphIndexState.check();
+  });
+
+  it('a node that is still there keeps its entries, and so do rows of the tables', () => {
+    const db = three();
+    const gone = make(db, 2, ALL);
+    // As many entries as there are deletes to come.
+    const [kept] = make(db, 1, ['Person']);
+    drop(db, gone);
+    // Eight entries of the two that went, two of the one that stayed, two deletes.
+    expect(pending(db).count).toBe(12);
+    expect([propsOf(db, kept!), propsOf(db, gone[0]!)]).toEqual([[[{ i: 0 }]], []]);
+    expect(tables(db)).toMatchObject({ nodes: [[kept, { i: 0 }]], labels: [[kept, 'Person']] });
+    // A node of the table deleted beside nodes made and gone: its delete is an entry that stays.
+    const more = make(db, 3, ALL);
+    drop(db, [kept!, ...more]);
+    expect(pending(db).count).toBeGreaterThan(0);
+    expect(tables(db)).toEqual({ nodes: [], labels: [], knows: [], likes: [] });
+    db.graphIndexState.check();
+  });
+
+  it('what a sweep took out of the log is counted no more', () => {
+    const db = three();
+    const gone = make(db, 4, []);
+    const [kept] = make(db, 1, []);
+    // Nine entries, eight of them of the four that went: the sweep takes those out.
+    drop(db, gone);
+    expect(pending(db).count).toBe(1);
+    // Seven more nodes: eight entries, none of a row that is gone.
+    const more = make(db, 7, []);
+    expect(pending(db).count).toBe(8);
+    expect(tables(db).nodes.map((n) => n[0])).toEqual([kept, ...more]);
+    db.graphIndexState.check();
+  });
+
+  it('what left the log when the tables were written is counted no more', () => {
+    const db = three();
+    db.exec('BEGIN');
+    const gone = make(db, 3, ['Person']);
+    drop(db, gone);
+    // A read of the node table inside the transaction has the tables written: nothing, for rows that are gone.
+    expect(nodes(db)).toEqual([]);
+    // Nine nodes, in the same transaction: as many entries as were counted for the three, which leave the log
+    // when it commits.
+    const more = make(db, 9, []);
+    db.exec('COMMIT');
+    expect(pending(db).count).toBe(9);
+    expect(tables(db).nodes.map((n) => n[0])).toEqual(more);
+    db.graphIndexState.check();
+  });
+
+  it('what was in the log when it was made its net effect is counted no more', () => {
+    const db = three();
+    pending(db).slack = 40;
+    const made = make(db, 9, ALL);
+    // One node's label taken and given back: two entries that are not counted with it.
+    write(db, p.graphSet('g', p.values([[p.lit(made[0]!)]], ['int']), [{ node: id, kind: 'labels', add: [], remove: ['City'] }]));
+    write(db, p.graphSet('g', p.values([[p.lit(made[0]!)]], ['int']), [{ node: id, kind: 'labels', add: ['City'], remove: [] }]));
+    expect(pending(db).count).toBe(38);
+    // 47 entries, 45 of them counted, nine of them deletes: too few for a sweep, and the log has grown past its
+    // slack, so it is made its net effect, which is nothing.
+    drop(db, made);
+    expect(pending(db).count).toBe(0);
+    // 45 nodes: as many entries as were counted.
+    const more = make(db, 45, []);
+    expect(pending(db).count).toBe(45);
+    expect(tables(db).nodes.map((n) => n[0])).toEqual(more);
+    db.graphIndexState.check();
+  });
+
+  it('a rollback takes back what its deletes counted', () => {
+    const db = three();
+    db.exec('BEGIN');
+    drop(db, make(db, 3, ['Person']));
+    db.exec('ROLLBACK');
+    expect(pending(db).count).toBe(0);
+    // Three nodes, then six more: three entries are what the deletes counted for their nodes' labels, nine what
+    // they counted in all.
+    const more = make(db, 3, []);
+    expect(pending(db).count).toBe(3);
+    more.push(...make(db, 6, []));
+    expect(pending(db).count).toBe(9);
+    expect(tables(db).nodes.map((n) => n[0])).toEqual(more);
+    // Deleted in a transaction that is rolled back, the nodes are there; deleted again, they are gone.
+    const again = make(db, 4, ALL);
+    db.exec('BEGIN');
+    drop(db, again);
+    expect(propsOf(db, again[0]!)).toEqual([]);
+    db.exec('ROLLBACK');
+    expect(propsOf(db, again[0]!)).toEqual([[{ i: 0 }]]);
+    drop(db, again);
+    expect(tables(db).nodes.map((n) => n[0])).toEqual(more);
+    db.graphIndexState.check();
+  });
+
+  it('a label taken from a node and given back, and props set again, are left to the sweep', () => {
+    const db = three();
+    const made = make(db, 2, ALL);
+    write(db, p.graphSet('g', p.values([[p.lit(made[0]!)]], ['int']), [{ node: id, kind: 'labels', add: [], remove: ['City'] }]));
+    write(db, p.graphSet('g', p.values([[p.lit(made[0]!)]], ['int']), [{ node: id, kind: 'labels', add: ['City'], remove: [] }]));
+    write(db, p.graphSet('g', p.values([[p.lit(made[1]!)]], ['int']), [{ node: id, kind: 'property', key: 'i', value: p.lit(9) }]));
+    drop(db, made);
+    // More entries than were counted: the log is not emptied at the commit, and nothing of it is written.
+    expect(pending(db).count).toBeGreaterThan(0);
+    const settles = pending(db).settles;
+    expect([propsOf(db, made[0]!), propsOf(db, made[1]!)]).toEqual([[], []]);
+    expect(tables(db)).toEqual({ nodes: [], labels: [], knows: [], likes: [] });
+    expect(pending(db).written).toBeGreaterThanOrEqual(0);
+    expect(pending(db).settles).toBe(settles + 1);
+    db.graphIndexState.check();
+  });
+
+  it('relationships made and deleted with their nodes', () => {
+    const db = three();
+    const made = write(db, p.graphCreate('g', numbers(6), [{ labels: ALL }, { labels: [] }], [{ type: 'KNOWS', start: { node: 0 }, end: { node: 1 }, props: map('n', id) }, { type: 'LIKES', start: { node: 1 }, end: { node: 0 } }])).rows;
+    // For each row: two nodes, three label entries, two relationships.
+    expect(pending(db).count).toBe(42);
+    const settles = pending(db).settles;
+    const gone = write(db, p.graphDelete('g', p.values(made.map((r) => [p.lit(r[1] as number), p.lit(r[2] as number)]), ['int', 'int']), [{ node: p.col(0, 0, 'int') }, { node: p.col(0, 1, 'int') }], { detach: true })).graph;
+    expect(gone).toMatchObject({ nodesDeleted: 12, relationshipsDeleted: 12 });
+    expect([pending(db).count, pending(db).settles]).toEqual([0, settles]);
+    expect([tables(db), pending(db).settles]).toEqual([{ nodes: [], labels: [], knows: [], likes: [] }, settles]);
+    db.graphIndexState.check();
+  });
+});
+
 describe("the graph's rules, kept against the index", () => {
   it('refuse what the tables refuse, with their errors, and leave nothing of the statement', () => {
     const db = graph();

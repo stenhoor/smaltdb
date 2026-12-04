@@ -828,7 +828,8 @@ bar is 1.00x). A range is the lowest and the highest of a series' turns, `main` 
 | Rows set again and again keep one entry each in the log | [#311](https://github.com/stenhoor/smaltdb/pull/311) | Setting 1,000 properties, statements that differ: 1.17x to 1.22x and 1.09x to 1.12x with a parameter, 1.51x to 1.57x and 1.31x to 1.38x with a literal |
 | An ORDER BY without a LIMIT is read in order where that costs less | [#312](https://github.com/stenhoor/smaltdb/pull/312) | Deleting 1,000 nodes alone, a parameter that differs: 1.14x to 1.18x and 1.02x to 1.08x. With the same text: seek by name 0.26x to 0.28x and 0.23x to 0.24x, a small label's nodes 0.49x to 0.51x and 0.41x to 0.42x |
 | A graph's next ids are read from its tables' ends only when a page was changed | [#313](https://github.com/stenhoor/smaltdb/pull/313) | Creating 1 node, statements that differ: 1.11x to 1.18x and 0.88x to 0.96x with a parameter, 1.28x to 1.45x and 1.12x to 1.19x with a literal |
-| A write's expressions over its row are compiled as expressions, with no plan run | The pull request that adds this row | Creating 1 node, statements that differ: 0.84x to 0.91x and 0.71x to 0.75x with a parameter, 1.05x to 1.09x and 0.91x to 0.96x with a literal |
+| A write's expressions over its row are compiled as expressions, with no plan run | [#314](https://github.com/stenhoor/smaltdb/pull/314) | Creating 1 node, statements that differ: 0.84x to 0.91x and 0.71x to 0.75x with a parameter, 1.05x to 1.09x and 0.91x to 0.96x with a literal |
+| A log whose every entry is of a row that is gone again is emptied with none of it read | [#315](https://github.com/stenhoor/smaltdb/pull/315) | Deleting 1,000 nodes alone, twelve turns each way, the medians: 1.04x and 0.91x with the same text, 1.12x and 0.98x with a parameter, 1.08x and 0.93x with a literal |
 
 1. **The log's entries are made by a constructor** (`exec/graph-pending.ts`, `Entry`). An entry of the log of rows the
    index holds ahead of the tables was an object written out where it is logged. In smaltcy's benchmark of statements
@@ -1093,3 +1094,39 @@ bar is 1.00x). A range is the lowest and the highest of a series' turns, `main` 
    with a parameter, 1.05x to 1.17x with a literal) and deleting 1,000 nodes (1.15x to 1.27x with the same text, 1.16x
    to 1.36x with a parameter, 1.15x to 1.36x with a literal). Merging a node that exists, with a literal, is at it
    (0.83x to 1.00x). The other 68 lines are under it.
+10. **A log whose every entry is of a row that is gone again is emptied with none of it read**
+    (`exec/graph-pending.ts`, `GraphPending.dead` and `empty`). Rows made and deleted again before their tables are
+    written leave nothing to write (step 4, "where it differs", 6), and their entries were taken out of the log by a
+    sweep when the deletes committed: the log read twice, with a set of the ids that were gone. smaltcy's benchmark
+    of deleting 1,000 nodes makes them first, so each of its deletes committed a log of 3,000 entries (a node, its
+    label and its delete, 1,000 times) of which none was left. The entries of such rows are now counted as they are
+    logged: for each delete of a row the tables never had, the delete itself, the entry it killed and, for a node,
+    the entries of the labels that went with it, which the delete says. Where the count is the log's length when a
+    transaction commits, every entry is one of them, and the log is emptied with none of it read. The count is never
+    more than there are: a rollback takes it back, and it is dropped whenever entries leave the log or are made anew
+    (a sweep, the log made its net effect, the tables written). A row whose entries are not all counted (a label
+    taken from a node and given back, props set again) leaves the log to the sweep, as before. Measured with `main`
+    at `1a995ea`, before change 9 was merged, and smaltcy's `main` (`54dedc2`), four turns each way for the
+    statements that differ and for the writes with the same text, three for the reads:
+
+    | Deleting 1,000 nodes | `main` | The change | smaltdb's own time (ms), `main` and the change |
+    |---|---|---|---|
+    | The same text every run | 1.10x to 1.26x | 0.96x to 1.06x | 0.448 to 0.510, 0.386 to 0.466 |
+    | A parameter that differs | 1.12x to 1.37x | 1.10x to 1.24x | 0.652 to 0.743, 0.596 to 0.711 |
+    | A literal that differs | 1.12x to 1.38x | 1.09x to 1.27x | 0.655 to 0.817, 0.627 to 1.00 |
+
+    Of the series' 74 lines two had ranges apart, both lower: the first of the table, and a read (group by city with
+    the same text), which runs none of the changed code. With statements that differ the series' turns are wide
+    beside the change, so the statement was also run alone, twelve turns each way, `main` and the change one after
+    the other in each turn:
+
+    | Deleting 1,000 nodes alone | `main` | The change | Turns in which the change read lower | smaltdb's own time (ms), the medians |
+    |---|---|---|---|---|
+    | The same text every run | 0.94x to 1.18x, median 1.04x | 0.85x to 1.03x, median 0.91x | 11 of 12 | 0.510, 0.427 |
+    | A parameter that differs | 0.96x to 1.19x, median 1.12x | 0.92x to 1.04x, median 0.98x | 11 of 12 | 0.781, 0.677 |
+    | A literal that differs | 0.94x to 1.18x, median 1.08x | 0.84x to 1.01x, median 0.93x | 10 of 12 | 0.742, 0.706 |
+
+    And alone again on `main` with change 9 (`106ad57`) and the change on that, four turns each way: 0.97x to 1.18x
+    and 0.82x to 0.88x with the same text, 1.01x to 1.10x and 0.98x to 1.00x with a parameter, 0.97x to 1.07x and
+    0.85x to 1.00x with a literal. The statement reads higher in the whole benchmark than alone, on `main` and with
+    the change, as it did before change 1: with statements that differ it is still over the bar there.
