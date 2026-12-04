@@ -741,10 +741,45 @@ class Pipeline {
    */
   private readonly exact: { cond: MapCondition; fn: string; line: number }[] = [];
 
-  /** The conditions on map keys that the conjuncts `preds` need to be true (`mapKeys`), with nothing emitted. */
-  conditionsOf(preds: BoundExpr[]): MapCondition[] {
-    for (const p of preds) this.mapConditions(p);
-    return this.mapKeys;
+  /**
+   * The conditions on keys of the map read from register `reg` that the conjuncts `preds` need to be true (`mapKeys`),
+   * with nothing emitted, and whether every conjunct is decided by one of them (`whole`): a conjunct that is exactly
+   * its condition (`exactMapConjunct`), or a comparison of `map_get(m, 'k')` with a number or text
+   * (`comparisonConjunct`). Such a conjunct has that one condition here. A condition on another map (one of an
+   * enclosing query's row, which a conjunct may read too) says nothing of this one.
+   */
+  decidersOf(preds: BoundExpr[], reg: number): { conditions: MapCondition[]; whole: boolean } {
+    let whole = true;
+    for (const p of preds) {
+      const d = this.exactMapConjunct(p) ?? this.comparisonConjunct(p);
+      if (d?.reg === reg) this.mapKeys.push(d);
+      else {
+        whole = false;
+        if (!d) this.mapConditions(p);
+      }
+    }
+    return { conditions: this.mapKeys.filter((c) => c.reg === reg), whole };
+  }
+
+  /**
+   * `p` as a comparison (`=`, `!=`, `<`, `<=`, `>`, `>=`) of `map_get(m, 'k')` with a number or text, a literal or a
+   * parameter, written either way round, where the stored bytes of the two compare as the operands do
+   * (`literalComparison`). For a value of the literal's kind the condition is the conjunct: it is true where the
+   * condition holds, and not where it fails. For a value of another kind, and for a parameter's value that the bytes
+   * are not compared with, the conjunct itself decides (`mapVerdict` in nested-ops.ts tells which).
+   */
+  private comparisonConjunct(p: BoundExpr): MapCondition | null {
+    if (p.k !== 'call' || isOpaque(p) || p.args.length !== 2) return null;
+    const op = traitsOf(p.fn).compare;
+    if (op === undefined) return null;
+    for (const flip of [false, true]) {
+      const x = p.args[flip ? 1 : 0]!;
+      const r = this.mapRead(x, 'map_get');
+      if (!r) continue;
+      const [c, lit, param] = this.literalComparison(op, x, p.args[flip ? 0 : 1]!, p.collation, flip);
+      return c === MapCompare.None ? null : { reg: r.reg, key: encodeKey([r.key]), op: c, lit, ...(param ? { param } : {}) };
+    }
+    return null;
   }
 
   /** WHERE: every conjunct must be true (NULL counts as false). */
@@ -1106,18 +1141,19 @@ function compileFn<T>(params: string[], src: string, args: unknown[]): T {
 }
 
 /**
+ * The conditions on keys of the map read from register `reg` that the conjuncts `preds` need to be true, as a
+ * generated scan finds them (`Pipeline.mapKeys`), with whether every conjunct is decided by a condition of its own
+ * (`Pipeline.decidersOf`): for a reader that holds a row's map as it is stored and can check it there (`mapVerdict`
+ * in nested-ops.ts), so it rules a row out by them, and asks no conjunct of a row whose conditions all hold.
+ */
+export function mapKeyDeciders(preds: BoundExpr[], reg: number, fallback: (e: BoundExpr) => FallbackNode): { conditions: MapCondition[]; whole: boolean } {
+  return new Pipeline(fallback).decidersOf(preds, reg);
+}
+
+/**
  * Generate one function that scans every leaf of a table, decodes the needed columns, evaluates
  * the WHERE conjuncts and steps the aggregates — no per-row operator calls.
  */
-/**
- * The conditions on keys of map columns that the conjuncts `preds` need to be true, as a generated scan finds them
- * (`Pipeline.mapKeys`), each with the register its map is read into: for a reader that holds a row's map as it is
- * stored and can check it there (`mapProbe`) before giving the row. The conjuncts still decide each row given.
- */
-export function mapKeyConditions(preds: BoundExpr[], fallback: (e: BoundExpr) => FallbackNode): MapCondition[] {
-  return new Pipeline(fallback).conditionsOf(preds);
-}
-
 export function generateFusedAggregate(
   preds: BoundExpr[],
   aggs: FusedAggSpec[],

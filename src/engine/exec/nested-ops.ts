@@ -762,6 +762,53 @@ export function mapProbe(m: Uint8Array, start: number, end: number, key: Uint8Ar
   }
 }
 
+/** What {@link mapVerdict} says of a condition: it fails, it holds, or the stored bytes do not tell. */
+export const PROBE_FAILS = 0;
+export const PROBE_HOLDS = 1;
+export const PROBE_OPEN = 2;
+
+/**
+ * {@link mapProbe} for a reader that can also take its word that the condition holds: `PROBE_FAILS` where `mapProbe`
+ * is false, `PROBE_HOLDS` where the map has the key and, with a comparison, the key's value is of the literal's kind
+ * and compares so with it (or is not NULL, for `NotNull`), and `PROBE_OPEN` where the bytes do not tell: the value is
+ * of another kind than the literal, or there is no literal to compare it with.
+ */
+export function mapVerdict(m: Uint8Array, start: number, end: number, key: Uint8Array, op: MapCompare, lit: Uint8Array | null): number {
+  const at = findMapKey(m, start, end, key);
+  if (at < 0) return PROBE_FAILS;
+  if (op === MapCompare.None) return PROBE_HOLDS;
+  if (op === MapCompare.NotNull) return m[at] !== NULL_TAG ? PROBE_HOLDS : PROBE_FAILS;
+  // A comparison within one kind is NULL, so not true, for a value of another kind, and for no literal.
+  const open = op >= MapCompare.KindLt ? PROBE_FAILS : PROBE_OPEN;
+  if (lit === null) return open;
+  const c = compareSameKind(m, at, lit);
+  if (c !== c) return open;
+  let holds: boolean;
+  switch (op) {
+    case MapCompare.Eq:
+      holds = c === 0;
+      break;
+    case MapCompare.Ne:
+      holds = c !== 0;
+      break;
+    case MapCompare.Lt:
+    case MapCompare.KindLt:
+      holds = c < 0;
+      break;
+    case MapCompare.Le:
+    case MapCompare.KindLe:
+      holds = c <= 0;
+      break;
+    case MapCompare.Gt:
+    case MapCompare.KindGt:
+      holds = c > 0;
+      break;
+    default:
+      holds = c >= 0;
+  }
+  return holds ? PROBE_HOLDS : PROBE_FAILS;
+}
+
 /**
  * Reads one key of maps without decoding the rest (ADR 0038): {@link findMapKey}, then only the value found is
  * decoded. A map whose elements are in `elements`' cache is binary searched there instead.

@@ -1,20 +1,27 @@
 /**
  * A label's nodes read from the graph's index (ADR 0040, section 5; ADR 0042, step 1). A plan that reads the label
  * index for one label's entries gets them from the label's set in memory, in the order the index gives them. Where
- * it then finds each node's row by its rowid in the index's property maps, the label's scan asks first whether the
- * row can pass the plan's conditions on its props, read where the row's map lies, and gives only the nodes that can.
+ * it then finds each node's row by its rowid in the index's property maps, the two scans run as one walk of the
+ * label's set: whether a row can pass the plan's conditions on its props is read where the row's map lies, only the
+ * nodes that can are given, and a row whose conditions decide its conjuncts is given with none of them asked.
  * Every database here runs with the test setting on (test/setup-sql.ts): a query that reads the index is run again
  * without it, and must give the same rows in the same order.
  */
 import { describe, expect, it } from 'vitest';
 import { Database, type DatabaseOptions } from '../src/engine/database.js';
+import type { MapCondition } from '../src/engine/exec/codegen.js';
+import type { Fn } from '../src/engine/exec/functions.js';
 import { GraphLabels } from '../src/engine/exec/graph-labels.js';
-import { GraphLabelEntries } from '../src/engine/exec/graph-scan.js';
+import { GraphProps } from '../src/engine/exec/graph-props.js';
+import { GraphLabelEntries, GraphLabelRows, GraphNodeScan } from '../src/engine/exec/graph-scan.js';
+import { MapCompare } from '../src/engine/exec/nested-ops.js';
+import { explainAnalyze, Filter, NestedLoopJoin } from '../src/engine/exec/operators.js';
 import { plan as p } from '../src/engine/index.js';
 import type { PlanExpr } from '../src/engine/plan/expr.js';
 import type { PlanOp } from '../src/engine/plan/ops.js';
 import type { PlanStatementInput } from '../src/engine/plan/statement.js';
 import type { PlanType } from '../src/engine/plan/types.js';
+import { decodeKey, encodeKey, readRowidKey } from '../src/engine/storage/key-codec.js';
 import { MemoryVfs } from '../src/engine/vfs/memory.js';
 import type { SqlValue } from '../src/engine/values.js';
 
@@ -118,6 +125,8 @@ const counted = (pred: PlanExpr): PlanOp => p.aggregate(benches(pred), [], [p.ag
 /** `pred` for each bench, evaluated in a projection: no scan reads ahead of that. */
 const each = (pred: PlanExpr): PlanOp => p.project(benches(), [ID, pred]);
 const passing = (r: unknown[][]): unknown[] => r.filter((x) => x[1] === 1 || x[1] === true).map((x) => x[0]);
+/** A conjunct on the node's id that no index answers, and which reads none of its props. */
+const LOW = cmp('cmp_lt', p.call('add', [ID, p.lit(0)], 'int'), p.lit(10));
 
 describe("a label's nodes", () => {
   it('are read from the graph index, in the order the label index gives them', () => {
@@ -448,6 +457,43 @@ describe("a label's nodes found in the node table", () => {
     expect(ran(db, byParam, [null, 'Bench'])[0]!.rows).toBe(BENCHES.filter((i) => props(i) !== null && 'i' in props(i)!).length);
   });
 
+  it('are the nodes the conjunct keeps for numbers and text at the edges of what the stored bytes compare', { timeout: 30_000 }, () => {
+    const db = open();
+    // One value each, as the property `v` of a bench: zero either way, integers past what a double holds exactly
+    // beside the doubles next to them, the ends of both ranges, text that differs by case, by length and at a NUL,
+    // and values that are neither a number nor text.
+    const STORED: unknown[] = [0, -0, 1, 1.5, -1, 2n ** 60n, 2n ** 60n + 1n, 2 ** 60, 2n ** 63n - 1n, -(2n ** 63n), 2n ** 53n + 1n, 2 ** 53, 1e300, -1e300, 5e-324, 0.1, '', 'a', 'A', 'ä', 'a\u0000b', 'ab', '1', true, false, null, [1], { a: 1 }];
+    setProps(db, BENCHES.slice(0, STORED.length), STORED.map((v) => ({ v })));
+    rows(db, benches());
+    const VALUES: SqlValue[] = [0, -0, 1, 1.5, -1, 2 ** 60, 2n ** 60n, 2n ** 60n + 1n, 2 ** 53, 2n ** 53n + 1n, 2n ** 63n - 1n, -(2n ** 63n), 1e300, -1e300, 5e-324, 0.1, Infinity, -Infinity, '', 'a', 'A', 'ä', 'a\u0000b', 'ab', '1'];
+    let checked = 0;
+    for (const fn of [...OPS, ...KINDS])
+      for (const v of VALUES) {
+        const type: PlanType = typeof v === 'string' ? 'text' : typeof v === 'bigint' ? 'int' : 'real';
+        const lit = { ...p.lit(v), type } as PlanExpr;
+        // A literal and a parameter, either way round: the nodes found are those the conjunct is true of.
+        for (const pred of [cmp(fn, get('v'), lit), cmp(fn, lit, get('v'))]) {
+          expect(ids(db, found(pred)), `${fn} ${String(v)}`).toEqual(passing(rows(db, each(pred))));
+          checked++;
+        }
+        for (const pred of [cmp(fn, get('v'), p.param(0, 'any')), cmp(fn, p.param(0, type === 'text' ? 'text' : 'num'), get('v'))]) {
+          expect(ids(db, found(pred), [v]), `${fn} $0 = ${String(v)}`).toEqual(passing(rows(db, each(pred), [v])));
+          checked++;
+        }
+      }
+    expect(checked).toBe((OPS.length + KINDS.length) * VALUES.length * 4);
+    // Each is decided where the value is of the kind compared with: zero is zero either way, and an integer is not
+    // the double next to it.
+    const eqTo = (v: SqlValue, type: PlanType): unknown[] => ids(db, found(cmp('cmp_eq', get('v'), { ...p.lit(v), type } as PlanExpr)));
+    const at = (v: unknown): number => BENCHES[STORED.findIndex((x) => Object.is(x, v))]!;
+    expect(eqTo(0, 'int')).toEqual([at(0), at(-0)]);
+    expect(eqTo(-0, 'real')).toEqual([at(0), at(-0)]);
+    expect(eqTo(2 ** 60, 'real')).toEqual([at(2n ** 60n), at(2 ** 60)]);
+    expect(eqTo(2n ** 60n + 1n, 'int')).toEqual([at(2n ** 60n + 1n)]);
+    expect(eqTo(2 ** 53, 'real')).toEqual([at(2 ** 53)]);
+    expect(eqTo('a', 'text')).toEqual([at('a')]);
+  });
+
   it('follow the props written, the nodes that come and go, and a rollback', () => {
     const db = open();
     const sevens = found(cmp('cmp_eq', get('i'), p.lit(7)));
@@ -534,5 +580,351 @@ describe("a label's nodes found in the node table", () => {
       expect(ids(tight, found(pred))).toEqual(want);
       expect(state(tight)).toMatchObject({ built: true, off: null, props: 0 });
     }
+  });
+});
+
+describe("a label's nodes and their rows, read in one walk of the label's set", () => {
+  type Row = Record<string, SqlValue> | null;
+  /** A map's bytes as a row stores them. */
+  const bytes = (m: Row): Uint8Array | null => (m === null ? null : encodeKey(Object.keys(m).sort().flatMap((k) => [k, m[k]!])));
+  const valueOf = (props: SqlValue, k: string): SqlValue | undefined => {
+    if (!(props instanceof Uint8Array)) return undefined;
+    const flat = decodeKey(props);
+    const at = flat.indexOf(k);
+    return at < 0 || at % 2 === 1 ? undefined : flat[at + 1]!;
+  };
+  /** `map_get(props, 'k') = 7`, as its condition and as its conjunct. */
+  const SEVEN: MapCondition = { reg: 3, key: encodeKey(['k']), op: MapCompare.Eq, lit: encodeKey([7]) };
+  const isSeven = (props: SqlValue): boolean => valueOf(props, 'k') === 7;
+
+  /**
+   * The two scans and the operator that runs them as one, alone: a label's set, the node table's maps, and the table's
+   * rows behind them. Registers: the entry's node and label, then the row's id and props. `pred`: a conjunct on the
+   * props (with `conditions`, those it needs; `whole`: they decide it). `reads`: the plan reads the props of each row.
+   * What ran is in `log`: the rows the conjunct was asked of, those read from the table, and those whose props were
+   * copied out of the maps. `cursor` is the table's, as the lookup last opened it.
+   */
+  function alone(o: { conditions?: MapCondition[]; whole?: boolean; pred?: (props: SqlValue) => boolean; reads?: boolean } = {}) {
+    const labels = new GraphLabels();
+    const maps = new GraphProps();
+    const table = new Map<number, Uint8Array | null>();
+    const log = { asked: [] as number[], read: [] as number[], copied: [] as number[] };
+    const copy = maps.get.bind(maps);
+    maps.get = (rowid) => {
+      const given = copy(rowid);
+      if (given !== undefined) log.copied.push(rowid);
+      return given;
+    };
+    const conjunct = o.pred !== undefined;
+    const props = o.reads === true || conjunct;
+    let at = -1;
+    const cursor = {
+      trusted: false,
+      seekNear: (key: Uint8Array) => (log.read.push((at = Number(readRowidKey(key, 0)))), table.has(at)),
+      compareKey: () => 0,
+      loadValue: () => undefined,
+      close: () => undefined,
+    };
+    // The node table as its scans read it: the props are column 1, read into register 3 where anything reads them.
+    const nodes = {
+      tableName: 'node',
+      rowidReg: 2,
+      extraRowidRegs: [],
+      decode: props ? [1, 3] : [],
+      reads: () => (props ? [1, 3] : []),
+      neededBesides: () => o.reads === true,
+      tree: { cursor: () => cursor },
+      load: (_c: unknown, r: SqlValue[]) => {
+        r[2] = at;
+        if (props) r[3] = table.get(at)!;
+      },
+      reader: { reset: () => undefined, column: () => table.get(at)! },
+    };
+    const state = { epoch: 1 };
+    const held = { labels: true, maps: true };
+    const unused = { open: () => undefined, next: () => false, close: () => undefined };
+    const entries = new GraphLabelEntries({ decode: [0, 0, 1, 1], rowidReg: -1, tableName: 'l' } as never, unused as never, () => (held.labels ? labels : null), state, { value: () => 'A', convert: (v) => v }, 0, 1, 'label');
+    const scan = new GraphNodeScan(nodes as never, () => (held.maps ? maps : null), state, (r) => r[0]!, 1);
+    scan.conditions = o.conditions ?? [];
+    if (scan.conditions.length > 0) entries.rows = scan;
+    const pred: Fn = (r) => (log.asked.push(r[2] as number), o.pred!(r[3]!) ? 1 : 0);
+    const join = new NestedLoopJoin(entries, conjunct ? new Filter(scan, pred) : scan, false, () => [2, 3]);
+    const op = new GraphLabelRows(join, entries, scan, conjunct ? [pred] : [], o.whole ?? !conjunct, []);
+    const r: SqlValue[] = [null, null, null, null];
+    /** A node of the label with its row; `known`: the maps hold the row. */
+    const add = (node: number, m: Row, known = true): void => {
+      labels.add('A', node);
+      table.set(node, bytes(m));
+      if (known) maps.put(node, bytes(m));
+    };
+    const next = (): SqlValue => (op.next() ? r[2]! : null);
+    /** A run from the start: the ids of the rows given, and what ran for them. */
+    const run = (): { ids: SqlValue[]; asked: number[]; read: number[]; copied: number[] } => {
+      log.asked = [];
+      log.read = [];
+      log.copied = [];
+      op.open(r);
+      const ids: SqlValue[] = [];
+      for (let id = next(); id !== null; id = next()) ids.push(id);
+      return { ids, ...log };
+    };
+    return { labels, maps, table, log, state, held, cursor, entries, scan, op, r, add, next, run };
+  }
+
+  it('gives a row the maps know with neither scan opened, and asks no conjunct of one its conditions decide', () => {
+    const t = alone({ conditions: [SEVEN], whole: true, pred: isSeven });
+    t.add(1, { k: 7 });
+    t.add(5, { k: 8 });
+    t.add(33, { a: 1, k: 7, z: 'x' });
+    // Text where the condition compares numbers: the bytes do not tell, and the conjunct is asked.
+    t.add(40, { k: '7' });
+    t.add(41, null);
+    t.add(42, {});
+    t.add(70_000, { k: 7 }, false);
+    t.add(70_001, { k: 6 }, false);
+    const opens = { label: 0, node: 0 };
+    const open = { label: t.entries.open, node: t.scan.open };
+    t.entries.open = (r) => (opens.label++, open.label.call(t.entries, r));
+    t.scan.open = (r) => (opens.node++, open.node.call(t.scan, r));
+    // The rows not known are read from the table and the conjunct is asked of them; the maps know them from then on.
+    expect(t.run()).toEqual({ ids: [1, 33, 70_000], asked: [40, 70_000, 70_001], read: [70_000, 70_001], copied: [40] });
+    expect([t.maps.known(70_000), t.maps.known(70_001), opens]).toEqual([true, true, { label: 0, node: 0 }]);
+    // They are rows the index does not hold: the lookup reads the table as it is, whatever the index holds ahead of it.
+    expect(t.cursor.trusted).toBe(true);
+    for (let again = 0; again < 2; again++) expect(t.run()).toEqual({ ids: [1, 33, 70_000], asked: [40], read: [], copied: [40] });
+    // The entry and the row are in the registers of each row given.
+    t.op.open(t.r);
+    expect([t.op.next(), t.r.slice(0, 3)]).toEqual([true, [1, 'A', 1]]);
+    expect([t.op.next(), t.r.slice(0, 3)]).toEqual([true, [33, 'A', 33]]);
+    // Conditions that do not decide the conjunct rule rows out, and it is asked of every other row, with its props.
+    const part = alone({ conditions: [SEVEN], whole: false, pred: (props) => isSeven(props) && valueOf(props, 'z') === 'x' });
+    part.add(1, { k: 7 });
+    part.add(5, { k: 8 });
+    part.add(33, { a: 1, k: 7, z: 'x' });
+    part.add(41, null);
+    expect(part.run()).toEqual({ ids: [33], asked: [1, 33], read: [], copied: [1, 33] });
+    // A conjunct with no condition on a key is asked of every row there is.
+    const free = alone({ pred: (props) => props === null });
+    free.add(1, { k: 7 });
+    free.add(41, null);
+    free.add(42, {}, false);
+    expect(free.run()).toEqual({ ids: [41], asked: [1, 41, 42], read: [42], copied: [1, 41] });
+    // A comparison within one kind is not true of a value of another kind, nor with nothing to compare with: the row
+    // is ruled out, and the conjunct is asked of none.
+    const atLeast = (lit: Uint8Array | null): MapCondition => ({ reg: 3, key: encodeKey(['k']), op: MapCompare.KindGe, lit });
+    const kind = alone({ conditions: [atLeast(encodeKey([7]))], whole: true, pred: () => true });
+    kind.add(1, { k: 7 });
+    kind.add(2, { k: 6 });
+    kind.add(3, { k: '8' });
+    kind.add(4, { k: null });
+    kind.add(5, { k: 8.5 });
+    expect(kind.run()).toEqual({ ids: [1, 5], asked: [], read: [], copied: [] });
+    const nothing = alone({ conditions: [atLeast(null)], whole: true, pred: () => true });
+    nothing.add(1, { k: 7 });
+    nothing.add(3, { k: '8' });
+    expect(nothing.run()).toEqual({ ids: [], asked: [], read: [], copied: [] });
+  });
+
+  it('copies the props of a row out of the maps only for what reads them', () => {
+    const rows: [number, Row][] = [[1, { k: 7 }], [5, { k: 8 }], [33, { k: 7, z: 'x' }], [41, null]];
+    // Nothing reads them: no conjunct, and a plan that reads the ids.
+    const ids = alone();
+    for (const [node, m] of rows) ids.add(node, m);
+    expect(ids.run()).toEqual({ ids: [1, 5, 33, 41], asked: [], read: [], copied: [] });
+    // A row gone from the index is no row, with no condition to fail either, and its table is not read.
+    ids.maps.setGone(5);
+    expect(ids.run()).toEqual({ ids: [1, 33, 41], asked: [], read: [], copied: [] });
+    // A node of the label whose row neither the maps nor the table have is no row: the table is asked each time.
+    ids.labels.add('A', 50);
+    for (let again = 0; again < 2; again++) expect(ids.run()).toEqual({ ids: [1, 33, 41], asked: [], read: [50], copied: [] });
+    ids.labels.remove('A', 50);
+    // The plan reads them: each row given has its own copy, or NULL.
+    const all = alone({ reads: true });
+    for (const [node, m] of rows) all.add(node, m);
+    all.op.open(all.r);
+    const given: SqlValue[] = [];
+    while (all.op.next()) given.push(all.r[3]!);
+    expect(given).toEqual(rows.map(([, m]) => bytes(m)));
+    expect(all.log.copied).toEqual([1, 5, 33, 41]);
+    // Both a conjunct its conditions decide and the plan: the rows given, and none of those ruled out.
+    const both = alone({ conditions: [SEVEN], whole: true, pred: isSeven, reads: true });
+    for (const [node, m] of rows) both.add(node, m);
+    expect(both.run()).toEqual({ ids: [1, 33], asked: [], read: [], copied: [1, 33] });
+    expect(both.r[3]).toEqual(bytes({ k: 7, z: 'x' }));
+    // A row read from the table has the props the table gave.
+    both.add(34, { k: 7, n: 1 }, false);
+    expect(both.run()).toEqual({ ids: [1, 33, 34], asked: [34], read: [34], copied: [1, 33] });
+    expect(both.r[3]).toEqual(bytes({ k: 7, n: 1 }));
+  });
+
+  it('goes on from after the last row given, in the label and the maps as they are then', () => {
+    const t = alone({ conditions: [SEVEN], whole: true, pred: isSeven });
+    for (const node of [1, 5, 33, 40, 70_000]) t.add(node, { k: 7 });
+    t.op.open(t.r);
+    expect([t.next(), t.next()]).toEqual([1, 5]);
+    // Nodes that come after the last one given are given, in the word the walk is in, in a later one and in a page
+    // that was not there; one that comes before it is not, and one that goes is not given.
+    for (const node of [3, 7, 34, 100_000]) t.add(node, { k: 7 });
+    t.labels.remove('A', 33);
+    // A row whose props changed is checked on its new map; one that is gone is no row, and the table is not read.
+    t.maps.put(34, bytes({ k: 8 }));
+    t.maps.setGone(40);
+    // A row the maps forgot is read from the table again, and one the table does not have is no row.
+    t.maps.forget(70_000);
+    t.maps.forget(100_000);
+    t.table.delete(100_000);
+    t.log.read = [];
+    expect([t.next(), t.next(), t.next(), t.next()]).toEqual([7, 70_000, null, null]);
+    expect([t.log.read, t.maps.known(70_000), t.maps.known(100_000)]).toEqual([[70_000, 100_000], true, false]);
+    // Opened again, it reads the label from its first node.
+    expect(t.run().ids).toEqual([1, 3, 5, 7, 70_000]);
+    // The maps let go by the index under the walk give nothing more: the rows are read from the table.
+    t.op.open(t.r);
+    expect([t.next(), t.next()]).toEqual([1, 3]);
+    t.maps.closed = true;
+    t.log.read = [];
+    expect([t.next(), t.next(), t.next(), t.next()]).toEqual([5, 7, 34, 40]);
+    expect(t.log.read).toEqual([5, 7, 34, 40]);
+  });
+
+  it('runs as the join of the two scans where the index cannot answer, and while EXPLAIN ANALYZE counts them', () => {
+    const make = () => {
+      const t = alone({ conditions: [SEVEN], whole: true, pred: isSeven });
+      t.add(1, { k: 7 });
+      t.add(5, { k: 8 });
+      t.add(33, { k: 7 });
+      t.add(40, { k: '7' });
+      t.add(70_000, { k: 7 }, false);
+      const opens = { label: 0, node: 0 };
+      const open = { label: t.entries.open, node: t.scan.open };
+      t.entries.open = (r) => (opens.label++, open.label.call(t.entries, r));
+      t.scan.open = (r) => (opens.node++, open.node.call(t.scan, r));
+      return { ...t, opens };
+    };
+    const want = { ids: [1, 33, 70_000], asked: [40, 70_000], read: [70_000], copied: [40] };
+    const one = make();
+    expect([one.run(), one.opens]).toEqual([want, { label: 0, node: 0 }]);
+    // Counted: the label's scan opens once and gives the nodes its conditions do not rule out, and the node table's
+    // scan opens for each of those. The conjunct is asked of each row that scan gives.
+    const counted = make();
+    counted.op.observed = true;
+    expect([counted.run(), counted.opens]).toEqual([{ ids: want.ids, asked: [1, 33, 40, 70_000], read: [70_000], copied: [1, 33, 40] }, { label: 1, node: 4 }]);
+    counted.op.observed = false;
+    counted.opens.label = counted.opens.node = 0;
+    expect([counted.run(), counted.opens]).toEqual([{ ...want, asked: [40], read: [] }, { label: 0, node: 0 }]);
+    // EXPLAIN ANALYZE counts them so (the join, the label's scan, the conjunct's filter, the node table's scan: the
+    // times each opened and the rows it gave), and leaves the operator as it was: the next run is the walk.
+    const analyzed = make();
+    expect(explainAnalyze(analyzed.op, analyzed.r, new WeakMap()).map((x) => [x.loops, x.rows])).toEqual([[1, 3], [1, 4], [4, 3], [4, 4]]);
+    expect(analyzed.op.observed).toBe(false);
+    expect(analyzed.run()).toEqual({ ...want, asked: [40], read: [] });
+    // No maps (the index holds none for the table): each row is read from the table. The index is asked once a run.
+    const bare = make();
+    bare.held.maps = false;
+    expect([bare.run(), bare.opens]).toEqual([{ ids: want.ids, asked: [1, 5, 33, 40, 70_000], read: [1, 5, 33, 40, 70_000], copied: [] }, { label: 1, node: 5 }]);
+    // Nothing says these are rows the index does not hold: the lookup is not trusted over it.
+    expect(bare.cursor.trusted).toBe(false);
+    bare.held.maps = true;
+    expect(bare.run().read).toEqual([1, 5, 33, 40, 70_000]);
+    // The next execution asks again: the maps know what they were told, not the rows the join read without them.
+    bare.state.epoch++;
+    bare.opens.label = bare.opens.node = 0;
+    expect([bare.run(), bare.opens]).toEqual([want, { label: 0, node: 0 }]);
+    // No label sets: the label index's own scan runs (here one that gives nothing).
+    bare.held.labels = false;
+    bare.state.epoch++;
+    expect([bare.run().ids, bare.opens]).toEqual([[], { label: 1, node: 0 }]);
+  });
+
+  it('is what a plan runs, with the same lines in EXPLAIN', () => {
+    const db = open();
+    const seven = cmp('cmp_eq', get('i'), p.lit(7));
+    /** The benches whose props have the key `i` (it is their id), and those of them from 100 on. */
+    const keyed = BENCHES.filter((i) => 'i' in (props(i) ?? {}));
+    const withKey = keyed.length;
+    const high = keyed.filter((i) => i >= 100).length;
+    const count = { copied: 0, walked: 0, joined: 0 };
+    const copy = GraphProps.prototype.get;
+    const next = GraphLabelRows.prototype.next;
+    GraphProps.prototype.get = function (this: GraphProps, rowid: number) {
+      const given = copy.call(this, rowid);
+      if (given !== undefined) count.copied++;
+      return given;
+    };
+    GraphLabelRows.prototype.next = function (this: GraphLabelRows) {
+      if ((this as unknown as { maps: GraphProps | null }).maps === null) count.joined++;
+      else count.walked++;
+      return next.call(this);
+    };
+    /** What a query ran: its rows, the props copied out of the maps, and the rows asked for of the walk. */
+    const ranBy = (op: PlanOp, params: unknown[] = []): { rows: number; copied: number; walked: number } => {
+      count.copied = count.walked = count.joined = 0;
+      const n = rows(db, op, params).length;
+      // The test setting runs the query again with no index: the join of the two scans, on the tables.
+      expect(count.joined).toBe(count.walked);
+      return { rows: n, copied: count.copied, walked: count.walked };
+    };
+    try {
+      rows(db, benches());
+      expect(state(db).props).toBe(BENCHES.length);
+      // A conjunct its condition decides, in a plan that reads the ids: no row's props are copied.
+      expect(explain(db, found(seven))).toBe(`${CHECKED}\n${NODE_SCAN}`);
+      expect(ranBy(found(seven))).toEqual({ rows: 1, copied: 0, walked: 2 });
+      expect(ranBy(found(cmp('cmp_eq', get('i'), p.param(0, 'any'))), [8])).toEqual({ rows: 1, copied: 0, walked: 2 });
+      expect(ranBy(found(cmp('cmp_ge', get('i'), p.lit(100))))).toEqual({ rows: high, copied: 0, walked: high + 1 });
+      // In a plan that reads the props: those of the rows given.
+      expect(ranBy(benches(seven))).toEqual({ rows: 1, copied: 1, walked: 2 });
+      // With no conjunct: every node of the label, and its props only for a plan that reads them.
+      expect(ranBy(p.project(benches(), [ID]))).toEqual({ rows: BENCHES.length, copied: 0, walked: BENCHES.length + 1 });
+      expect(ranBy(benches())).toEqual({ rows: BENCHES.length, copied: BENCHES.length, walked: BENCHES.length + 1 });
+      // A value of another kind than the one compared with, and a conjunct with no condition on a key: the conjunct
+      // is asked of each row that has the key, or of every row, with its props.
+      expect(ranBy(found(cmp('cmp_eq', get('i'), p.param(0, 'any'))), ['8'])).toEqual({ rows: 0, copied: withKey, walked: 1 });
+      expect(ranBy(found(p.isNull(get('i'))))).toEqual({ rows: BENCHES.length - withKey, copied: BENCHES.length, walked: BENCHES.length - withKey + 1 });
+      // A nested plan that gives the props to a plan that reads only the ids: the output is dropped, so nothing reads
+      // them but a conjunct its condition decides, or nothing at all with a conjunct on the id.
+      const idsOf = (nested: PlanOp): PlanOp => p.project(p.join('cross', p.project(nested, [ID, PROPS]), p.fromColumns([[1]] as never, ['int'])), [p.col(0, 0, 'int')]);
+      const low = BENCHES.filter((i) => i < 10).length;
+      expect(explain(db, idsOf(benches(seven)))).toContain(`${CHECKED}\n`);
+      expect(ranBy(idsOf(benches(seven)))).toEqual({ rows: 1, copied: 0, walked: 2 });
+      expect(explain(db, idsOf(benches(LOW)))).toContain(`${LABEL_SCAN}\n${NODE_SCAN}`);
+      expect(ranBy(idsOf(benches(LOW)))).toEqual({ rows: low, copied: 0, walked: low + 1 });
+      // Read after all, the props are there.
+      expect(ranBy(p.join('cross', p.project(benches(LOW), [ID, PROPS]), p.fromColumns([[1]] as never, ['int'])))).toEqual({ rows: low, copied: BENCHES.length, walked: low + 1 });
+    } finally {
+      GraphProps.prototype.get = copy;
+      GraphLabelRows.prototype.next = next;
+    }
+  });
+
+  it('asks the conjuncts of a row in the order the join asks them', () => {
+    const db = open();
+    rows(db, benches());
+    // A conjunct that fails for bench 200, which the other drops.
+    const loud = p.isNull(p.caseWhen([{ when: eq(ID, p.lit(200)), then: p.call('raise_error', [p.lit('asked of bench 200')], 'any') }], 'any'));
+    expect(explain(db, found(p.and(LOW, loud)))).toBe(`${LABEL_SCAN}\n${NODE_SCAN}`);
+    expect(ids(db, found(p.and(LOW, loud)))).toEqual(BENCHES.filter((i) => i < 10));
+    expect(() => ids(db, found(p.and(loud, LOW)))).toThrow('asked of bench 200');
+  });
+
+  it("checks a node's props for the conditions on them, and not for one on a map of an enclosing query's row", () => {
+    const db = open();
+    schema(db, { op: 'createTable', table: { name: 't', columns: [column('id', 'INTEGER'), column('m', 'MAP', M)], keys: KEY, checks: [], foreignKeys: [], storage: 'row' }, temp: false, ifNotExists: false });
+    write(db, p.append('t', p.fromColumns([[1, 2, 3], [{ x: 4 }, { x: 5 }, { y: 1 }]] as never, ['int', M]), [0, 1]));
+    rows(db, benches());
+    // The map of the enclosing query's row (a row of `t`), read by a conjunct on the node one level in.
+    const OUTER = p.col(0, 1, M, 'binary', 1);
+    const x = p.call('map_get', [OUTER, p.lit('x')], 'any');
+    const hasX = p.call('map_contains_key', [OUTER, p.lit('x')], 'bool');
+    /** For each row of `t`: how many benches pass `conjunct`. */
+    const perRow = (conjunct: PlanExpr): unknown[][] => rows(db, p.project(p.scan('t', [0, 1]), [p.col(0, 0, 'int'), p.scalar(counted(conjunct), 'int')]));
+    const low = BENCHES.filter((i) => i < 10).length;
+    // Whether the enclosing row's map has a key is asked of no node's props: no bench has the key.
+    expect(perRow(p.caseWhen([{ when: hasX, then: cmp('cmp_lt', ID, p.lit(10)) }], 'bool'))).toEqual([[1, low], [2, low], [3, 0]]);
+    expect(perRow(p.caseWhen([{ when: p.not(p.isNull(x)), then: cmp('cmp_lt', ID, p.lit(10)) }], 'bool'))).toEqual([[1, low], [2, low], [3, 0]]);
+    // A condition on the node's props beside it is checked, and the two maps' values are compared.
+    expect(perRow(p.caseWhen([{ when: hasX, then: cmp('cmp_eq', get('i'), p.lit(7)) }], 'bool'))).toEqual([[1, 1], [2, 1], [3, 0]]);
+    expect(perRow(cmp('cmp_eq', x, get('i')))).toEqual([[1, 1], [2, 0], [3, 0]]);
+    expect(perRow(cmp('cmp_eq', x, ID))).toEqual([[1, 1], [2, 1], [3, 0]]);
   });
 });

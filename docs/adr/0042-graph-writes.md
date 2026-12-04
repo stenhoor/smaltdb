@@ -830,6 +830,7 @@ bar is 1.00x). A range is the lowest and the highest of a series' turns, `main` 
 | A graph's next ids are read from its tables' ends only when a page was changed | [#313](https://github.com/stenhoor/smaltdb/pull/313) | Creating 1 node, statements that differ: 1.11x to 1.18x and 0.88x to 0.96x with a parameter, 1.28x to 1.45x and 1.12x to 1.19x with a literal |
 | A write's expressions over its row are compiled as expressions, with no plan run | [#314](https://github.com/stenhoor/smaltdb/pull/314) | Creating 1 node, statements that differ: 0.84x to 0.91x and 0.71x to 0.75x with a parameter, 1.05x to 1.09x and 0.91x to 0.96x with a literal |
 | A log whose every entry is of a row that is gone again is emptied with none of it read | [#315](https://github.com/stenhoor/smaltdb/pull/315) | Deleting 1,000 nodes alone, twelve turns each way, the medians: 1.04x and 0.91x with the same text, 1.12x and 0.98x with a parameter, 1.08x and 0.93x with a literal |
+| A label's nodes and their rows are read in one walk of the label's set | [#316](https://github.com/stenhoor/smaltdb/pull/316) | Deleting 1,000 nodes, statements that differ: 0.94x to 1.12x and 0.80x to 0.89x with a parameter, 0.94x to 1.13x and 0.76x to 0.90x with a literal |
 
 1. **The log's entries are made by a constructor** (`exec/graph-pending.ts`, `Entry`). An entry of the log of rows the
    index holds ahead of the tables was an object written out where it is logged. In smaltcy's benchmark of statements
@@ -1130,3 +1131,57 @@ bar is 1.00x). A range is the lowest and the highest of a series' turns, `main` 
     and 0.82x to 0.88x with the same text, 1.01x to 1.10x and 0.98x to 1.00x with a parameter, 0.97x to 1.07x and
     0.85x to 1.00x with a literal. The statement reads higher in the whole benchmark than alone, on `main` and with
     the change, as it did before change 1: with statements that differ it is still over the bar there.
+
+11. **A label's nodes and their rows are read in one walk of the label's set** (`exec/graph-scan.ts`,
+    `GraphLabelRows`; `exec/graph-props.ts`, `GraphProps.verdict`; `exec/planner.ts`, `labelRows`). Deleting 1,000
+    nodes and setting 1,000 properties find their rows the same way: a label's nodes, read from the graph index,
+    each joined to its row, read through the index's property maps. With a statement's parts timed inside the
+    whole benchmark (three turns, the medians of 200 statements), that read was the part that had grown since the
+    statement ran alone, and the write had not: deleting 1,000 nodes with a literal that differs, on `main`, read
+    for 226 to 277 microseconds alone and 346 to 447 in the whole benchmark, and did the rest in 358 to 415 and 368
+    to 466. The read ran as a nested loop of two scans under the filters of the plan's conjuncts: for every node
+    the label's scan gave, the node table's scan was opened, the row's props were copied out of the maps, and each
+    conjunct ran on the copy, though the label's scan had already checked the conjunct's condition on the stored
+    bytes to rule rows out. One operator now does the work of both scans in one walk of the label's set. For each
+    node the maps say what its props are to the conjuncts: a node that is gone, or whose props fail a condition, is
+    passed over; where every conjunct is decided by its condition and each holds, the row is given with no conjunct
+    asked, and with no copy of its props unless something else in the plan reads them; any other row the maps know
+    is given its props, and the conjuncts are asked; a row they do not know is read from the table, which tells
+    them. A conjunct is decided by its condition where it is exactly that condition (a key the map has, IS NOT
+    NULL, a comparison within one kind) or a comparison of a key's value with a number or text, a literal or a
+    parameter; where the stored bytes do not tell (a value of another kind than the one compared with, a parameter
+    not compared as bytes), the conjunct runs. The operator runs as the join of the two scans where the index
+    cannot answer, and while EXPLAIN ANALYZE counts what each scan does: EXPLAIN shows the lines it did.
+
+    Two things were found on the way. A conjunct on the node that also read a map of an enclosing query's row (a
+    correlated subquery) had the conditions on that map checked against the node's props, on `main` too, so nodes
+    were left out of the answer: only the conditions on the node's own props are kept now. And the conditions were
+    given to the maps as an array made by `Array.prototype.map`, which V8 gives another hidden class once the
+    function that calls `map` is optimized, and another again where it is empty. The walk is optimized for the
+    classes it has seen, and each new one dropped that code (a bailout, `wrong map`), three times in a run of the
+    benchmark: the walk then ran at half its speed or less for the 4 to 14 ms V8 took to compile it again. Deleting
+    1 node, whose 200 timed statements take some 12 microseconds each, read 1.05x to 1.14x in two turns of four
+    for it (`main` in that series: 0.56x to 0.66x). The conditions are a chain of objects now, all of one class,
+    and V8's traces of the benchmark show none of those bailouts.
+
+    Measured with `main` at `f7ab89f` and smaltcy's `main` (`54dedc2`), four turns each way for the statements that
+    differ and for the writes with the same text, three for the reads:
+
+    | Statement | `main` | The change | smaltdb's own time (ms), `main` and the change |
+    |---|---|---|---|
+    | Deleting 1,000 nodes, a parameter that differs | 0.94x to 1.12x | 0.80x to 0.89x | 0.713 to 0.786, 0.529 to 0.760 |
+    | Deleting 1,000 nodes, a literal that differs | 0.94x to 1.13x | 0.76x to 0.90x | 0.668 to 1.13, 0.514 to 0.804 |
+    | Deleting 1,000 nodes, the same text every run | 0.93x to 1.07x | 0.86x to 1.03x | 0.469 to 0.496, 0.439 to 0.468 |
+    | Setting 1,000 properties, a parameter that differs | 0.94x to 1.18x | 0.97x to 1.07x | 0.872 to 1.26, 0.627 to 0.891 |
+    | Setting 1,000 properties, a literal that differs | 1.00x to 1.20x | 0.98x to 1.15x | 0.762 to 0.929, 0.608 to 0.909 |
+    | Setting 1,000 properties, the same text every run | 0.84x to 1.02x | 0.89x to 1.05x | 0.476 to 0.528, 0.449 to 0.504 |
+
+    Of the series' 74 lines three had ranges apart, all lower: the first two of the table, and a read with the same
+    text (a small label's nodes, 0.39x to 0.48x and 0.33x to 0.37x). Deleting 1 node read 0.58x to 0.73x with a
+    literal and 0.57x to 0.64x with a parameter (`main`: 0.61x to 0.67x and 0.56x to 0.62x). Timed as before, the
+    read of deleting 1,000 nodes in the whole benchmark takes 150 to 237 microseconds with a literal and 145 to 167
+    with a parameter (`main`: 348 to 414). Setting 1,000 properties did not move: its read is the smaller part of
+    it (with a parameter, 189 to 363 microseconds on `main` and 162 to 190 with the change, and the rest of the
+    statement 374 to 783 and 383 to 434), and what is left is in the write. No line was over the bar in every turn,
+    on `main` or with the change; four had turns on both sides of it with the change (setting 1,000 properties,
+    all three ways, and deleting 1,000 nodes with the same text), and six on `main`.

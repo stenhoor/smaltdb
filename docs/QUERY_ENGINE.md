@@ -335,16 +335,25 @@ See [ADR 0008](adr/0008-materialized-views-and-columnar-segments.md).
   set keeps, however many nodes it has (an index's entries are counted only up to `COUNT_CAP`). The rows the planner
   expects of the label are that count where it is under what the table's statistics give for a label, and the
   statistics' number otherwise, as with a count of entries.
-- **A label's nodes, checked before their rows are asked for.** Where an inner join then finds each of those nodes
-  in its node table by `rowid = node`, through `GraphNodeScan`, the planner gives that scan the conditions the
-  conjuncts on its row need of the props (`mapKeyConditions`, `exec/codegen.ts`: what a generated scan checks on a
-  stored map before it decodes a row, section 7) and tells the label's scan of it (`Planner.checkLabelNodes`). The
-  label's scan asks, node by node, whether the property maps rule the row out (`GraphProps.rulesOut`: `mapProbe` on
-  the row's map where it lies in the maps' buffer, with no copy; a parameter's bytes are made when the scan opens)
-  and gives only the other nodes, so nothing more runs for a node ruled out. A row the maps don't know is never
-  ruled out: the node's scan reads it from the table and it is known from then on, so the first read of a label
-  costs a row lookup for each of its nodes. The conjuncts' filters still decide each row given. An outer join, and
-  a node found by anything but the entry's node, are not checked.
+- **A label's nodes and their rows, read in one walk.** Where an inner join then finds each of those nodes in its
+  node table by `rowid = node`, through `GraphNodeScan`, the two scans run as one operator: `GraphLabelRows`
+  (`exec/graph-scan.ts`; `Planner.labelRows`). The planner gives the node's scan the conditions the conjuncts on
+  its row need of the props (`mapKeyDeciders`, `exec/codegen.ts`: what a generated scan checks on a stored map
+  before it decodes a row, section 7; a condition on another map, one of an enclosing query's row, is not one of
+  them), and finds whether each conjunct is decided by its one condition: a conjunct that is exactly a condition,
+  or a comparison of `map_get(m, 'k')` with a number or text, a literal or a parameter. The operator walks the
+  label's set and asks the property maps about each node's row (`GraphProps.verdict`: `mapVerdict` on the row's map
+  where it lies in the maps' buffer, with no copy; a parameter's bytes are made when it opens). A row a condition
+  rules out is passed over. A row whose conditions all hold, where they decide every conjunct, is given with no
+  conjunct asked, and its props are copied out of the maps only where something else in the plan reads them. Any
+  other row the maps know (one whose value is of another kind than the one a comparison is with, and every row
+  where a conjunct has no such condition) is given its props, and the conjuncts' filters decide it. A row the maps
+  don't know is read from the table by the node scan's lookup, decided by the filters, and known from then on, so
+  the first read of a label costs a row lookup for each of its nodes. Where the index holds no maps or no label
+  sets when the operator opens, and while `EXPLAIN ANALYZE` counts the scans, it runs as the nested loop of the
+  two: the label's scan asks whether the maps rule a row out (`GraphProps.rulesOut`) and gives only the other
+  nodes, and the filters decide each row given. The rows are the same. An outer join, and a node found by anything
+  but the entry's node, always run as the nested loop.
 - **Relationships.** A `relationships` operation is a source of a join region, like a table (`Source.rel` in
   `exec/planner.ts`), with four access paths (`relationshipOptions`): every relationship; those at the node a
   condition gives for `node`, or for `other`; those between the two nodes when conditions give both. The conditions
