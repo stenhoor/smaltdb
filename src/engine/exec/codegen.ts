@@ -771,7 +771,7 @@ class Pipeline {
   private comparisonConjunct(p: BoundExpr): MapCondition | null {
     if (p.k !== 'call' || isOpaque(p) || p.args.length !== 2) return null;
     const op = traitsOf(p.fn).compare;
-    if (op === undefined || op === 'IS' || op === 'IS NOT') return null;
+    if (op === undefined) return null;
     for (const flip of [false, true]) {
       const x = p.args[flip ? 1 : 0]!;
       const r = this.mapRead(x, 'map_get');

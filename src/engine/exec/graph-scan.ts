@@ -377,8 +377,11 @@ export class GraphNodeScan implements Operator {
   private r!: SqlValue[];
   private maps: GraphProps | null = null;
   private epoch = -1;
-  /** The register of the row's props; -1 until the scan first opens, or where the plan doesn't read them. */
-  private propsReg = -1;
+  /**
+   * The register of the row's props, for what still reads them when the scan first opens (`prepare`); -1 until then,
+   * and where nothing does.
+   */
+  propsReg = -1;
   /** Whether the maps can answer: the plan reads nothing of the row but its rowid and, where it does, its props. */
   private inMemory = false;
   private ready = false;
@@ -579,11 +582,10 @@ export class GraphLabelRows implements Operator {
   private maps: GraphProps | null = null;
   private checks: readonly PropsCheck[] = [];
   /**
-   * The register the props are read from by whatever reads them (-1: nothing does), and whether something other than
-   * the conjuncts does, so every row given has them there.
+   * Whether something other than the conjuncts reads the row's props, so every row given has them in their register
+   * (`GraphNodeScan.propsReg`). Null until the walk first opens: what the plan reads of the row is known by then.
    */
-  private propsReg = -2;
-  private always = false;
+  private always: boolean | null = null;
 
   constructor(
     /** The join of the two scans: what runs where the index cannot answer. */
@@ -610,13 +612,7 @@ export class GraphLabelRows implements Operator {
     }
     this.maps = maps;
     this.checks = this.scan.checks(r);
-    if (this.propsReg === -2) {
-      // Once: what the plan reads of the row is known by now (`GraphNodeScan.prepare`).
-      const a = this.scan.access;
-      this.propsReg = -1;
-      for (let i = 0; i < a.decode.length; i += 2) if (a.decode[i] === this.scan.propsCol) this.propsReg = a.decode[i + 1]!;
-      this.always = a.neededBesides(this.scan.propsCol, this.uses);
-    }
+    this.always ??= this.scan.access.neededBesides(this.scan.propsCol, this.uses);
   }
 
   next(): boolean {
@@ -629,7 +625,9 @@ export class GraphLabelRows implements Operator {
     const scan = this.scan;
     const checks = this.checks;
     const whole = this.whole;
-    const propsReg = this.propsReg;
+    const always = this.always === true;
+    // Where the props go for what still reads them: -1 where nothing does, and no copy of them is made.
+    const propsReg = scan.propsReg;
     // The walk of `GraphLabelEntries.next`, with the row of each node found here.
     const pages = set.pages;
     const inPage = (1 << LABEL_PAGE_WORD_BITS) - 1;
@@ -657,7 +655,7 @@ export class GraphLabelRows implements Operator {
         v = ROW_ASK;
       } else {
         scan.giveRowid(node, r);
-        if (propsReg >= 0 && (v === ROW_ASK || this.always)) r[propsReg] = maps.get(node)!;
+        if (propsReg >= 0 && (v === ROW_ASK || always)) r[propsReg] = maps.get(node)!;
       }
       if (v === ROW_ASK && !this.passes(r)) continue;
       e.word = word;
