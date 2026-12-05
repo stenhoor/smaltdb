@@ -23,7 +23,7 @@ copy here: lines and roles change, and a copy taken before the change is out of 
 | Command | What it does | When |
 |---|---|---|
 | `npm ci && npm run deps` | Installs dependencies, then the pinned `@smaltdb/io`, `@smaltdb/external` and `@smaltworks/smaltql` builds from `packed.json` (see below) | First, and again after every `npm ci` or `npm install` |
-| `npm run check` | `npm run typecheck` (TypeScript 7, the `typescript7` dev dependency) then `npm test` (vitest): what CI's `test` job runs | Before every commit |
+| `npm run check` | `npm run typecheck` (TypeScript 7, the `typescript7` dev dependency), `npm run build` (every CI job starts with it) then `npm test` (vitest): what CI's `test` job runs, before it runs the tests again with `SMALT_PLAN_ROUNDTRIP=1` | Before every commit |
 | `npm run test:browser` | Builds `dist/`, then runs the browser integration tests (Playwright). CI runs them on Chromium, Firefox and WebKit | Changes to the client, worker, server, OPFS or multi-tab code |
 | `npm run slt` (in smaltql) | The sqllogictest subset (122k records), run in `stenhoor/smaltql` against a `--local` smaltdb | Changes to the planner, expressions or functions |
 | `npm run bench` | Storage micro-benchmarks in Node (`bench:micro -- <name>` runs one of `bench/micro/`; `bench:browser` compares engines in a browser against SQLite WASM; `bench:native` in Node against native SQLite) | Performance work; compare with `bench/results/` |
@@ -51,6 +51,10 @@ Playwright is resolved globally in local containers (see `test/browser/playwrigh
 
 ## Lessons from CI failures
 
+- **Two TypeScripts.** `npm run typecheck` is TypeScript 7, and the declarations of `npm run build` are TypeScript
+  6.0.3's, which rejects code that 7 accepts (an inferred type that refers to itself, TS7022). Every CI job builds
+  this checkout first (`scripts/fetch-packed.mjs`), so a push that only passed the typecheck fails all four jobs in
+  their first minute: `npm run check` runs the build. Read the last run's result before pushing again.
 - **Lockfile.** Adding or changing any dependency means running `npm install` and committing `package-lock.json`.
   Otherwise `npm ci` fails and no tests run.
 - **Docs examples are tests.** `test/docs-examples.test.ts` runs every SQL example in `docs/reference` and type-checks
