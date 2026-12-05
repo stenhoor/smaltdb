@@ -898,6 +898,8 @@ describe("the columns a write's read gives", () => {
     expect(plansOf(p.project(p.limit(p.eager(set(read())), 3), [ID]))[1]).toEqual(ids());
     // A projection that computes reads what its expressions read, whatever is read of what it gives.
     expect(readOf(quiet(p.project(set(read()), [p.call('add', [ID, p.lit(1)], 'int')])))).toEqual(ids());
+    // A projection that picks reads what is read of its rows: here the id, which it gives second.
+    expect(readOf(p.project(p.project(set(read()), [PROPS, ID]), [p.col(0, 1, 'int')]))).toEqual(ids());
   });
 
   it('is the column where the write, or what is above it, reads it', () => {
@@ -909,6 +911,8 @@ describe("the columns a write's read gives", () => {
     // A projection above the write that picks the props, and one that computes with them.
     expect(readOf(p.project(set(whole), [PROPS]))).toBe(whole);
     expect(readOf(quiet(p.project(set(whole), [N])))).toBe(whole);
+    // One that gives the props first, under one that picks its first column.
+    expect(readOf(p.project(p.project(set(whole), [PROPS, ID]), [p.col(0, 0, M)]))).toBe(whole);
     // An expression that holds a plan may read any column of its row.
     expect(readOf(quiet(set(whole, p.caseWhen([{ when: p.exists(one), then: p.param(0, 'any') }], 'any', p.lit(null, 'any')))))).toBe(whole);
     // An operation above the write that is run as a plan over its rows is given them whole; so is a write that makes nodes.

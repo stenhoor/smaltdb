@@ -178,8 +178,8 @@ function columnsRead(x: unknown, into: Set<number> = new Set()): Set<number> | n
   }
   const o = x as Record<string, unknown>;
   if (o.k === 'subquery' || o.k === 'inSubquery') return null;
-  // A column of the row, as `pickOf` reads one.
-  if (o.k === 'col') return o.input === 0 && o.depth === 0 ? into.add(o.index as number) : null;
+  // Outside a nested plan every column an expression names is the row's own.
+  if (o.k === 'col') return into.add(o.index as number);
   for (const v of Object.values(o)) if (columnsRead(v, into) === null) return null;
   return into;
 }
