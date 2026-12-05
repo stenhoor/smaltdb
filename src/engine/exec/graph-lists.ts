@@ -85,6 +85,12 @@ export class GraphLists {
   /** Moves with every change: a cursor from before it must seek again (blocks move and are reused). */
   version = 0;
 
+  /**
+   * `grown` is called when the lists take more memory: a slab, a page of heads, a directory or a larger one. It is
+   * called in the middle of a write, so it must not read the lists.
+   */
+  constructor(private readonly grown: () => void = () => undefined) {}
+
   /** Bytes held. */
   bytes(): number {
     return 4 * (this.slabInts + this.pageCount * PAGE + this.dirInts);
@@ -103,6 +109,7 @@ export class GraphLists {
         this.room = Math.min(SLAB, this.room === 0 ? FIRST_SLAB : 2 * this.room);
         this.slabs.push(new Int32Array(this.room));
         this.slabInts += this.room;
+        this.grown();
         // Offset 0 of the first slab is never a block: a reference of 0 means none.
         this.top = this.slabs.length === 1 ? 1 : 0;
       }
@@ -172,6 +179,7 @@ export class GraphLists {
     if (p === undefined) {
       this.pages[node >>> PAGE_BITS] = p = new Int32Array(PAGE);
       this.pageCount++;
+      this.grown();
     }
     p[node & PAGE_MASK] = value;
   }
@@ -181,6 +189,7 @@ export class GraphLists {
     d.chunks[0] = first;
     d.chunks[1] = second;
     this.dirInts += 8;
+    this.grown();
     const at = this.freeDirs.length > 0 ? this.freeDirs.pop()! : this.dirs.length;
     this.dirs[at] = d;
     return at;
@@ -192,6 +201,7 @@ export class GraphLists {
       const next = new Int32Array(2 * d.chunks.length);
       next.set(d.chunks);
       this.dirInts += d.chunks.length;
+      this.grown();
       d.chunks = next;
     }
     d.chunks.copyWithin(at + 1, at, d.n);

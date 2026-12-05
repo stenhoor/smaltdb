@@ -299,6 +299,40 @@ interface Program {
   searches?: (() => boolean)[];
 }
 
+/**
+ * A program with every field a program may have, in one order: what kind of statement it is for (a query, a write, a
+ * setting) then shows in its fields' values, and not in which fields it has. A JavaScript engine lays an object out
+ * by the fields it was given and their order, and compiles the code that reads it for the layouts it has met; a
+ * program laid out another way sends the code that runs every statement (`registers`, `execute`) back to be compiled
+ * again. So the first write after many reads did, and the first setting.
+ *
+ * Every field of `Program` is named here: one that is added to it and not listed does not compile.
+ */
+function programOf(p: Program): Program {
+  const whole: { [K in keyof Required<Program>]: Program[K] } = {
+    regCount: p.regCount,
+    plan: p.plan,
+    exec: p.exec,
+    readonly: p.readonly,
+    singleRowWrite: p.singleRowWrite,
+    rowAssumptions: p.rowAssumptions,
+    graphIndex: p.graphIndex,
+    externals: p.externals,
+    rows: p.rows,
+    columns: p.columns,
+    columnTypes: p.columnTypes,
+    bound: p.bound,
+    memory: p.memory,
+    language: p.language,
+    nested: p.nested,
+    form: p.form,
+    graphWrite: p.graphWrite,
+    settles: p.settles,
+    searches: p.searches,
+  };
+  return whole;
+}
+
 /** Whether the tables are brought up to date before a program runs: it reads them, or a search of its can't read its index as it is. */
 const settlesFirst = (p: Program): boolean => p.settles === true || (p.searches !== undefined && !p.searches.every((s) => s()));
 
@@ -310,7 +344,7 @@ function stoppedAt(p: Program, search: (() => boolean) | null): void {
 }
 
 /** The statement that brings the tables up to date with the graph indexes: it writes, and gives nothing. */
-const SETTLE: Program = { regCount: 0, readonly: false, columns: [], columnTypes: [] };
+const SETTLE: Program = programOf({ regCount: 0, readonly: false, columns: [], columnTypes: [] });
 
 let graphCheck: boolean | undefined;
 /**
@@ -2554,11 +2588,17 @@ export class Database implements FunctionContext {
     const bound = data ? this.receivedStatement(given as PlanStatementInput) : this.receivedBound(given as BoundStatement);
     // Its parameters, then the values its language took out of it (`LanguageStatement.shape`).
     const count = ps.paramCount + (ps.shape?.values.length ?? 0);
+    // The program is this statement's own: what the statement adds is set on it (`programOf`: its fields are there).
     const p = this.compileBound(bound, count, ps.text);
+    p.bound = bound;
+    p.language = language;
     // Settings (work_mem, foreign_keys) belong to this connection.
-    if (!data) return { ...p, bound, memory: reads.memory() || bound.kind === 'setting', language };
+    p.memory = reads.memory() || bound.kind === 'setting';
+    if (!data) return p;
     // Plan data names its tables without looking them up, and may read a parameter as a list, struct or map.
-    return { ...p, bound, memory: reads.memory() || bound.kind === 'setting' || this.planUsesMemoryObjects(bound), language, nested: nestedParams(bound, count) };
+    p.memory = p.memory || this.planUsesMemoryObjects(bound);
+    p.nested = nestedParams(bound, count);
+    return p;
   }
 
   /**
@@ -2623,14 +2663,15 @@ export class Database implements FunctionContext {
     const planner = new Planner(this.plannerDeps(this.rewritePolicy(bound)), regs);
     planner.sqlText = text;
     // Every program records what it compiles: statements given as plans and as a language's text alike.
-    const done = (p: Omit<Program, 'regCount'>): Program => ({
-      ...p,
-      bound: given,
-      regCount: regs.count,
-      rowAssumptions: planner.rowAssumptions,
-      externals: planner.finishExternals(),
-      ...(planner.readsGraphIndex ? { graphIndex: true } : {}),
-    });
+    const done = (p: Omit<Program, 'regCount'>): Program =>
+      programOf({
+        ...p,
+        bound: given,
+        regCount: regs.count,
+        rowAssumptions: planner.rowAssumptions,
+        externals: planner.finishExternals(),
+        ...(planner.readsGraphIndex ? { graphIndex: true } : {}),
+      });
     switch (bound.kind) {
       case 'query': {
         const plan = this.planQuery(bound, planner);
@@ -3647,7 +3688,7 @@ export class Database implements FunctionContext {
     const planner = new Planner(this.plannerDeps(), regs);
     const qp = planner.planPlan(plan, columns);
     if (!qp) throw new SmaltError('SMALT_INTERNAL', 'the physical planner declined a plan');
-    return { plan: qp, readonly: true, regCount: regs.count, columns: qp.columns.map((c) => c.name), columnTypes: qp.columns.map((c) => c.type) };
+    return programOf({ plan: qp, readonly: true, regCount: regs.count, columns: qp.columns.map((c) => c.name), columnTypes: qp.columns.map((c) => c.type) });
   }
 
   /** Run read-only program `p` with `params` in its first registers; its rows. */
@@ -5908,10 +5949,16 @@ export class Database implements FunctionContext {
    * their ids.
    */
   private graphIdsOf(name: string, of: 'node' | 'relationship'): GraphIds {
+    // Every statement that writes a graph asks. While the count stands the graph is the one it was (a graph is
+    // changed, and dropped, by a change of a page), so for the name asked with last its layout is not looked up: what
+    // was kept for a graph that is dropped since is never read, because the count moved with the drop.
+    const last = this.graphIdsLast;
+    if (last !== null && last.name === name && last.kept.read[of] === this.pager.writes) return last.kept.ids;
     const g = this.graphLayout(name);
     const key = g.name.toLowerCase();
     let kept = this.graphIds.get(key);
     if (!kept) this.graphIds.set(key, (kept = { ids: { node: 0, relationship: 0 }, past: new Set(), read: { node: -1, relationship: -1 } }));
+    this.graphIdsLast = { name, kept };
     if (kept.read[of] === this.pager.writes) return kept.ids;
     for (const table of of === 'node' ? g.nodeTables : g.edgeTables) {
       const first = !kept.past.has(table);
@@ -5930,6 +5977,8 @@ export class Database implements FunctionContext {
    * last read (-1: never).
    */
   private readonly graphIds = new Map<string, { ids: GraphIds; past: Set<string>; read: { node: number; relationship: number } }>();
+  /** The name `graphIdsOf` was asked with last, and that graph's entry of `graphIds`. */
+  private graphIdsLast: { name: string; kept: { ids: GraphIds; past: Set<string>; read: { node: number; relationship: number } } } | null = null;
 
   /** One more than the largest rowid of a table; with `past`, of its past versions too where it keeps history. */
   private nextIdOf(name: string, past: boolean): number {
@@ -6779,7 +6828,7 @@ export abstract class PreparedStatement {
     ix.suspended = true;
     const without: SqlValue[][] = [];
     try {
-      const c = this.open(params);
+      const c = this.open(p, params);
       try {
         for (let row = c.next(); row !== null; row = c.next()) without.push(row);
       } finally {
@@ -6806,33 +6855,32 @@ export abstract class PreparedStatement {
   }
 
   /**
-   * Runs `f`, a run of this statement. Where the statement only reads, and a table it reads is behind its graph's
-   * index (ADR 0042, section 2), it is stopped there: the tables are written, and it runs again. It is remembered as
-   * one that reads the tables, which are then brought up to date before it runs.
+   * Runs `f`, a run of this statement, with the program it runs. Where the statement only reads, and a table it
+   * reads is behind its graph's index (ADR 0042, section 2), it is stopped there: the tables are written, and it runs
+   * again. It is remembered as one that reads the tables, which are then brought up to date before it runs.
    */
-  private reading<T>(params: BindParams | undefined, f: () => T): T {
+  private reading<T>(params: BindParams | undefined, f: (p: Program) => T): T {
     const db = this.db;
-    if (!db.behind) return f();
     const p = this.progFor(params);
-    if (!p.readonly) return f();
+    if (!db.behind || !p.readonly) return f(p);
     if (settlesFirst(p)) db.settleNow();
     try {
-      return f();
+      // The tables may have been written since: the program is asked for again, as one compiled for them.
+      return f(this.progFor(params));
     } catch (e) {
       if (e !== PENDING_READ) throw e;
       stoppedAt(p, PENDING_READ.search);
       db.settleNow();
-      return f();
+      return f(this.progFor(params));
     }
   }
 
   /** Execute for side effects. */
   run(params?: BindParams): RunResult {
-    return this.reading(params, () => this.runOnce(params));
+    return this.reading(params, (p) => this.runOnce(p, params));
   }
 
-  private runOnce(params?: BindParams): RunResult {
-    const p = this.progFor(params);
+  private runOnce(p: Program, params?: BindParams): RunResult {
     const regs = this.registers(p, params);
     if (p.exec) return this.db.execute(p, () => p.exec!(regs));
     // A query run for side effects: drain it.
@@ -6853,8 +6901,8 @@ export abstract class PreparedStatement {
 
   /** Execute and return every row as an array of values. */
   all(params?: BindParams): SqlValue[][] {
-    return this.reading(params, () => {
-      const c = this.open(params);
+    return this.reading(params, (p) => {
+      const c = this.open(p, params);
       try {
         const out: SqlValue[][] = [];
         for (let row = c.next(); row !== null; row = c.next()) out.push(row);
@@ -6871,8 +6919,9 @@ export abstract class PreparedStatement {
    * `lastInsertRowid`.
    */
   result(params?: BindParams): QueryResult {
-    return this.reading(params, () => {
-      const c = this.open(params);
+    return this.reading(params, (p) => {
+      if (p.exec || p.rows) return this.made(p, params);
+      const c = this.open(p, params);
       try {
         const rows: SqlValue[][] = [];
         for (let row = c.next(); row !== null; row = c.next()) rows.push(row);
@@ -6886,18 +6935,43 @@ export abstract class PreparedStatement {
   }
 
   /**
+   * The result of a run of `p` whose rows are all made before the first is given (`exec`, `rows`: a write, a
+   * setting, an EXPLAIN), as reading `open`'s cursor to its end gives it. No cursor is made for them. None of them
+   * is a query whose rows are compared with what it gives without a graph index (`checkGraphIndex`): a write is not
+   * read-only, and of those that are, only an EXPLAIN reads a graph, and its rows are its plan.
+   */
+  private made(p: Program, params: BindParams | undefined): QueryResult {
+    const regs = this.registers(p, params);
+    const form = (p.form ??= resultForm(p.columnTypes));
+    if (p.exec) {
+      const run = this.db.execute(p, () => p.exec!(regs));
+      return p.readonly ? { columns: p.columns, columnTypes: p.columnTypes, rows: [] } : { columns: p.columns, columnTypes: p.columnTypes, rows: [], ...run };
+    }
+    const made = this.db.execute(p, () => p.rows!(regs));
+    const graph = this.db.takeGraphWritten();
+    // Its rows are the result's own, in the form of their columns, as a cursor gives them.
+    const rows = form.plain ? made.slice() : made.map((row) => rowInForm(form, row.slice()));
+    if (p.readonly) return { columns: p.columns, columnTypes: p.columnTypes, rows };
+    // A write with RETURNING: its counts, as `run` would give them.
+    const changes = this.db.changes();
+    const lastInsertRowid = this.db.lastInsertRowid();
+    return graph
+      ? { columns: p.columns, columnTypes: p.columnTypes, rows, changes, lastInsertRowid, graph }
+      : { columns: p.columns, columnTypes: p.columnTypes, rows, changes, lastInsertRowid };
+  }
+
+  /**
    * Execute and return a cursor over the result rows. Nothing is written while a cursor is open, so the tables are
    * brought up to date with the graph indexes before one that reads opens (ADR 0042, section 2): it is not stopped
    * at a table half way.
    */
   cursor(params?: BindParams): RowCursor {
     if (this.db.behind && this.progFor(params).readonly) this.db.settleNow();
-    return this.open(params);
+    return this.open(this.progFor(params), params);
   }
 
-  /** A cursor over the result rows, for a caller that reads them all before it returns (`reading`). */
-  private open(params?: BindParams): RowCursor {
-    const p = this.progFor(params);
+  /** A cursor over the result rows of a run of `p`, for a caller that reads them all before it returns (`reading`). */
+  private open(p: Program, params?: BindParams): RowCursor {
     const regs = this.registers(p, params);
     // How its rows are given, worked out once for the program (a cursor is made for every run).
     const form = (p.form ??= resultForm(p.columnTypes));
@@ -7270,12 +7344,7 @@ export class RowCursor implements OpenCursor {
 
   /** `row` with its bool and temporal columns as results give them. */
   private converted(row: SqlValue[]): SqlValue[] {
-    const f = this.form;
-    if (f.bools.length) asBooleans(row, f.bools);
-    for (const [c, t] of f.temporals) row[c] = temporalText(t, row[c]);
-    for (const [c, t] of f.nested) row[c] = nestedResult(t, row[c]) as SqlValue;
-    for (const c of f.anys) row[c] = anyResult(row[c]) as SqlValue;
-    return row;
+    return rowInForm(this.form, row);
   }
 
   /**
@@ -7341,6 +7410,15 @@ interface ResultForm {
   readonly nested: readonly [number, NestedTypeName][];
   readonly anys: readonly number[];
   readonly plain: boolean;
+}
+
+/** `row` with its columns as a result of form `f` gives them: changed in place. */
+function rowInForm(f: ResultForm, row: SqlValue[]): SqlValue[] {
+  if (f.bools.length) asBooleans(row, f.bools);
+  for (const [c, t] of f.temporals) row[c] = temporalText(t, row[c]);
+  for (const [c, t] of f.nested) row[c] = nestedResult(t, row[c]) as SqlValue;
+  for (const c of f.anys) row[c] = anyResult(row[c]) as SqlValue;
+  return row;
 }
 
 function resultForm(types: readonly StaticType[]): ResultForm {

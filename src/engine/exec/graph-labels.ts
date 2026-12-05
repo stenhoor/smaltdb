@@ -34,6 +34,12 @@ export class GraphLabels {
   /** Entries in all sets. */
   entries = 0;
 
+  /**
+   * `grown` is called when the sets take more memory: one more page of a label's set. It is called in the middle of
+   * a write, so it must not read the sets.
+   */
+  constructor(private readonly grown: () => void = () => undefined) {}
+
   /** Bytes held. */
   bytes(): number {
     return this.pages * PAGE_WORDS * 4;
@@ -94,6 +100,7 @@ export class GraphLabels {
     if (page === undefined) {
       page = set.pages[at] = new Uint32Array(PAGE_WORDS);
       this.pages++;
+      this.grown();
     }
     const word = (node >>> 5) & (PAGE_WORDS - 1);
     const bit = 1 << (node & 31);

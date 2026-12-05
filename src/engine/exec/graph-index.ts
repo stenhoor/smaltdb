@@ -95,6 +95,16 @@ export class GraphIndex {
   counter = -1;
   /** How many times it was built (tests). */
   builds = 0;
+  /**
+   * A part of it took more memory since it was last found under its limit (`GraphIndexes.over`): its lists, its
+   * label sets or a table's property maps. While none has, it is no larger than it was then: a part starts with no
+   * memory, and takes more only where it says so (`grown`).
+   */
+  grew = true;
+  /** What its lists and label sets are given to say that they took more memory. */
+  readonly grown = (): void => {
+    this.grew = true;
+  };
 
   constructor(readonly name: string) {}
 
@@ -373,6 +383,7 @@ export class GraphIndexes {
     if (have === undefined) {
       // They grow as rows are read: over the limit they are let go, and the lists stay.
       const maps = new GraphProps(() => {
+        g.grew = true;
         if (g.bytes() <= this.limit) return;
         // Maps that hold rows their tables have not can't be let go: they take no more rows read from the tables
         // until those are written (`settled`).
@@ -399,9 +410,9 @@ export class GraphIndexes {
       // Another connection committed.
       g.drop();
     }
-    g.out = new GraphLists();
-    g.in = new GraphLists();
-    g.labels = g.labelTable ? new GraphLabels() : null;
+    g.out = new GraphLists(g.grown);
+    g.in = new GraphLists(g.grown);
+    g.labels = g.labelTable ? new GraphLabels(g.grown) : null;
     g.counter = counter;
     g.builds++;
     if (!this.fill(g, 0)) {
@@ -510,9 +521,16 @@ export class GraphIndexes {
     if (g.out !== null && g.bytes() > this.limit && !g.shed(this.limit)) this.stop(g, `its index needs more than ${this.limit} bytes`);
   }
 
-  /** Whether a graph's index is over its limit. */
+  /**
+   * Whether a graph's index is over its limit. It is asked after every statement that writes a graph into its
+   * index, so the sizes of its parts are added up only when one of them took more memory since the index was last
+   * found under the limit.
+   */
   over(g: GraphIndex): boolean {
-    return g.bytes() > this.limit;
+    if (!g.grew) return false;
+    if (g.bytes() > this.limit) return true;
+    g.grew = false;
+    return false;
   }
 
   /** A row was written to an edge table. */
