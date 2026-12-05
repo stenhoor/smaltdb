@@ -157,6 +157,77 @@ function holdsPlan(x: unknown): boolean {
   return Object.values(o).some(holdsPlan);
 }
 
+/**
+ * The columns of a stage's rows that what is above it reads: null where it may read any of them.
+ *
+ * A read under a write gives NULL for the others (`unread`). A node is two columns to a plan, its id and its props,
+ * and a write names the node by its id: the props of the nodes a statement sets a key of, or deletes, are read by
+ * nothing, and a read that gives them copies each row's out of the graph's index.
+ */
+type Needed = ReadonlySet<number> | null;
+
+/**
+ * The columns of the operation's own row that `x` (an expression, or anything that holds expressions) reads, added to
+ * `into`. Null where it holds a nested plan: what such a plan reads of the row is not looked for.
+ */
+function columnsRead(x: unknown, into: Set<number> = new Set()): Set<number> | null {
+  if (x === null || typeof x !== 'object' || ArrayBuffer.isView(x)) return into;
+  if (Array.isArray(x)) {
+    for (const v of x) if (columnsRead(v, into) === null) return null;
+    return into;
+  }
+  const o = x as Record<string, unknown>;
+  if (o.k === 'subquery' || o.k === 'inSubquery') return null;
+  // Outside a nested plan every column an expression names is the row's own.
+  if (o.k === 'col') return into.add(o.index as number);
+  for (const v of Object.values(o)) if (columnsRead(v, into) === null) return null;
+  return into;
+}
+
+/** What is needed of a write's input: what is needed of its rows above it, which are its input's, and what it reads of them itself (`own`). */
+function neededWith(needed: Needed, own: unknown): Needed {
+  return needed === null ? null : columnsRead(own, new Set(needed));
+}
+
+/** What is needed of the input of a projection that only picks (`picksOf`): the columns picked for what is needed of its rows. */
+function neededOfPicks(picks: readonly number[], needed: Needed): Needed {
+  const out = new Set<number>();
+  picks.forEach((pick, j) => {
+    if (pick >= 0 && (needed === null || needed.has(j))) out.add(pick);
+  });
+  return out;
+}
+
+/**
+ * A query whose rows are `op`'s with NULL in the columns that are not `needed`: `op` with a NULL of the column's
+ * type where a projection only picks a column (`pickOf`) that nothing reads. The projections are the one at its
+ * top and those that give it its rows through operations that pass rows on as they are: a limit, a sort (which
+ * reads its keys) and an `eager` (which a plan that writes no graph drops). What is under any other operation is
+ * left, and so is an expression that computes: one that fails would not fail any more. A projection that gives a
+ * sort's first columns is left as well, with what is under the sort looked at: the planner runs it as one
+ * operation with the sort (`matchShape` in exec/planner.ts), and as two with a NULL among its columns.
+ */
+function unread(op: PlanOp, needed: ReadonlySet<number>): PlanOp {
+  switch (op.op) {
+    case 'eager':
+    case 'limit':
+      return { ...op, input: unread(op.input, needed) };
+    case 'sort': {
+      const read = columnsRead(op.keys, new Set(needed));
+      return read === null ? op : { ...op, input: unread(op.input, read) };
+    }
+    case 'project': {
+      if (op.input.op === 'sort' && op.exprs.every((e, i) => pickOf(e) === i)) return { ...op, input: unread(op.input, needed) };
+      // A NULL, a parameter and what computes are left as they are.
+      const exprs = op.exprs.map((e, i) => (!needed.has(i) && (pickOf(e) ?? PICK_NULL) >= 0 ? lit(null, typeOf(e)) : e));
+      const read = columnsRead(exprs);
+      return { ...op, exprs, input: read === null ? op.input : unread(op.input, read) };
+    }
+    default:
+      return op;
+  }
+}
+
 /** The highest column of the operation's own row that `e` reads outside nested plans, or -1. */
 function highestColumn(e: unknown): number {
   if (e === null || typeof e !== 'object' || ArrayBuffer.isView(e)) return -1;
@@ -335,31 +406,35 @@ export class GraphWrite {
 
   /**
    * An operation's rows. `quiet`: nothing above it, up to an operation that reads all its rows first, reads the
-   * graph, writes or stops early, so a write here may write all its rows at once.
+   * graph, writes or stops early, so a write here may write all its rows at once. `needed`: the columns of its rows
+   * that what is above it reads. It is passed down through the operations whose rows are their input's, or picked
+   * or computed from them with no plan run, to the query under them (`query`); the input of any other operation is
+   * read whole.
    */
-  private stream(op: PlanOp, quiet: boolean): Stream {
+  private stream(op: PlanOp, quiet: boolean, needed: Needed = null): Stream {
     if (holdsWrite(op)) refuse('a write in a nested plan of an expression');
-    if (!writesGraph(op)) return this.reads(op);
+    if (!writesGraph(op)) return this.reads(op, needed);
     if (op.op === 'project') {
       const picks = picksOf(op.exprs);
-      if (picks !== null) return this.picking(op, picks, this.stream(op.input, quiet));
-      if (!holdsPlan(op.exprs)) return this.computing(op, this.stream(op.input, quiet));
+      if (picks !== null) return this.picking(op, picks, this.stream(op.input, quiet, neededOfPicks(picks, needed)));
+      // Every expression is computed for a row, whatever is read of what they give.
+      if (!holdsPlan(op.exprs)) return this.computing(op, this.stream(op.input, quiet, columnsRead(op.exprs)));
     }
     switch (op.op) {
       case 'graphCreate':
         return this.create(op, this.stream(op.input, false), quiet);
       case 'graphSet':
-        return this.set(op, this.stream(op.input, false), quiet);
+        return this.set(op, this.stream(op.input, false, neededWith(needed, op.items)), quiet);
       case 'graphDelete':
-        return this.delete(op, this.stream(op.input, false), quiet);
+        return this.delete(op, this.stream(op.input, false, neededWith(needed, op.targets)), quiet);
       case 'graphMerge':
         return this.merge(op, this.stream(op.input, false), quiet);
       case 'eager': {
-        const input = this.stream(op.input, true);
+        const input = this.stream(op.input, true, needed);
         return { types: input.types, rows: (ctx) => all(input, ctx), run: (ctx, sink) => all(input, ctx).every(sink) };
       }
       case 'limit':
-        return this.limit(op, this.stream(op.input, false));
+        return this.limit(op, this.stream(op.input, false, needed));
       case 'filter':
       case 'project':
       case 'explode':
@@ -393,12 +468,12 @@ export class GraphWrite {
    * A part that writes nothing. One query, unless operations at its top that pass rows on as they come read the graph
    * for each row: from the lowest of those up they are a plan run for each row of the query below them.
    */
-  private reads(op: PlanOp): Stream {
+  private reads(op: PlanOp, needed: Needed = null): Stream {
     const steps: Step[] = [];
     for (let s = op.op === 'join' ? null : step(op); s !== null; s = s.input.op === 'join' ? null : step(s.input)) steps.push(s);
     let lowest = steps.length - 1;
     while (lowest >= 0 && steps[lowest]!.calm) lowest--;
-    if (lowest < 0) return this.query(op);
+    if (lowest < 0) return this.query(op, needed);
     return this.perRow(op, this.query(steps[lowest]!.input), (leaf) => steps.slice(0, lowest + 1).reduceRight((below, s) => s.over(below), leaf));
   }
 
@@ -406,8 +481,11 @@ export class GraphWrite {
    * One query, all its rows read when they are first wanted. Rows that are written out with nothing to compute
    * (`values` whose rows are expressions that are parameters and NULLs, under an `eager` or not: the one empty row a
    * write with no input has) are made here, with no plan run for them. A row of `values` has no column to read.
+   *
+   * Of a query that is run, the columns that are not `needed` are NULL (`unread`), so the query reads only the
+   * others from its tables, as any plan does for the columns its top reads.
    */
-  private query(op: PlanOp): Stream {
+  private query(op: PlanOp, needed: Needed = null): Stream {
     let leaf = op;
     while (leaf.op === 'eager') leaf = leaf.input;
     const written = leaf.op === 'values' && leaf.columns === undefined ? leaf.rows.map((r) => picksOf(r)) : null;
@@ -415,8 +493,10 @@ export class GraphWrite {
       const made = (ctx: Ctx): Row[] => written.map((picks) => picked(picks!, NO_ROW, ctx.params));
       return { types: this.typesOf(op), rows: made, run: (ctx, sink) => made(ctx).every(sink) };
     }
-    const rows = (ctx: Ctx): Row[] => this.host.run(op, ctx.params)!;
-    return { types: this.typesOf(op), rows, run: (ctx, sink) => rows(ctx).every(sink) };
+    const types = this.typesOf(op);
+    const plan = needed === null || types.every((_t, i) => needed.has(i)) ? op : unread(op, needed);
+    const rows = (ctx: Ctx): Row[] => this.host.run(plan, ctx.params)!;
+    return { types, rows, run: (ctx, sink) => rows(ctx).every(sink) };
   }
 
   /** A row as a relation, its values the plan's parameters after the statement's. */

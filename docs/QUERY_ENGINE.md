@@ -402,6 +402,15 @@ and what reads the graph above a write reads it as it is then.
   time. Operations above a write that pass rows on are one plan over a row; those that need all their rows are a
   plan over the rows held. The stages are made when the statement first runs, and again when the schema version has
   moved since: a label or a type the statement added itself moves it.
+- **A read gives what is read of it.** Each stage is told which columns of its rows are read above it: a write's
+  own expressions read some, and so do the operations above it that pick or compute from its rows; a limit and an
+  `eager` pass on what is asked of them. Any other operation reads its rows whole, and the statement reads its
+  top's. The query under a write is then given with a NULL of the column's type where one of its projections only
+  picks a column that nothing reads: the projection at its top, and those under a limit or a sort (whose keys are
+  read), which pass rows on as they are. A node is its id and its props to a plan, and a write names it by its
+  id: a statement that sets a key of a label's nodes, or deletes them, reads their ids and none of their props,
+  which a read that gives them copies out of the graph's index for each row. An expression that computes is left
+  in place, so one that fails still fails.
 - **A stage's rows are a relation.** A plan over rows the statement holds reads them through a table function,
   `smalt_stage_rows_<k>`, that the database serves from the `GraphWrite` that is running
   (`Database.virtualTable`). A plan over one row reads it as parameters after the statement's own.

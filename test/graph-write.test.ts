@@ -6,6 +6,7 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import * as client from '../src/client/index.js';
 import { Database } from '../src/engine/database.js';
+import { GraphProps } from '../src/engine/exec/graph-props.js';
 import { plan as p } from '../src/engine/index.js';
 import type { PlanExpr } from '../src/engine/plan/expr.js';
 import type { GraphWriteCounts, PlanOp } from '../src/engine/plan/ops.js';
@@ -839,6 +840,208 @@ describe('what a write reads', () => {
     // In a merge's match.
     expect(() => write(db, p.graphMerge('g', 4, one, p.project(p.graphCreate('g', p.working(4, ['int']), [{ labels: [] }]), [p.col(0, 0, 'int')]), { created: [] }))).toThrow(/a match that writes is not supported/);
     expect(nodes(db)).toEqual([]);
+  });
+});
+
+describe("the columns a write's read gives", () => {
+  // A node is two columns to a plan, its id and its props, and a write names the node by its id. A read under a
+  // write gives NULL in a column that nothing above it reads, so it takes only the others from its tables. What is
+  // read of a write's rows: what its own expressions read, and what the operations above it read. The NULL is put
+  // where a projection of the read only picks the column: the one at its top, and those under a limit or a sort.
+  const ID = p.col(0, 0, 'int');
+  const PROPS = p.col(0, 1, M);
+  const N = p.call('map_get', [PROPS, p.lit('n')], 'any');
+  const scan = (): PlanOp => p.scan('node', [0, 1]);
+  /** The nodes as a language gives them to a write: each one's id and props. */
+  const read = (): PlanOp => p.project(scan(), [ID, PROPS]);
+  /** A NULL of the type the props have. */
+  const NONE = p.lit(null, M);
+  /** The same with NULL for the props. */
+  const ids = (): PlanOp => p.project(scan(), [ID, NONE]);
+  const by = (index: number, desc = false) => [{ expr: p.col(0, index, 'int'), desc, nullsFirst: false, collation: 'binary' as const }];
+  const set = (input: PlanOp, value: PlanExpr = p.param(0, 'any')): PlanOp => p.graphSet('g', input, [{ node: ID, kind: 'property', key: 'k', value: any(value) }]);
+  /** A statement that gives no column of its rows, as one with nothing to return does. */
+  const quiet = (plan: PlanOp): PlanOp => p.project(plan, []);
+  /** Four nodes, each with its number as `n`. */
+  const four = (): Database => {
+    const db = graph();
+    write(db, p.graphCreate('g', numbers(4), [{ labels: [], props: map('n', any(p.col(0, 0, 'int'))) }]));
+    // The tables are not written and compared at each statement's end, which runs plans of its own.
+    db.graphChecks = false;
+    return db;
+  };
+  /** The plans the engine runs of its own for `plan` (`Database.internalPlan`), as they are given to it: the first is the read under its write. */
+  const plansOf = (plan: PlanOp, params: unknown[] = [7], db = four()): PlanOp[] => {
+    const d = db as unknown as { internalPlan: (...a: unknown[]) => unknown };
+    const inner = d.internalPlan;
+    const run: PlanOp[] = [];
+    d.internalPlan = function (this: unknown, ...a: unknown[]): unknown {
+      run.push(a[0] as PlanOp);
+      return inner.apply(this, a);
+    };
+    try {
+      write(db, plan, params);
+    } finally {
+      delete (d as { internalPlan?: unknown }).internalPlan;
+    }
+    return run;
+  };
+  const readOf = (plan: PlanOp, params?: unknown[]): PlanOp | undefined => plansOf(plan, params)[0];
+
+  it('is NULL in the props of nodes that a write names by their ids', () => {
+    expect(readOf(quiet(set(read())))).toEqual(ids());
+    expect(readOf(quiet(p.graphDelete('g', read(), [{ node: ID }], { detach: true })), [])).toEqual(ids());
+    // Under an eager, where a language puts a read that must end before the write starts.
+    expect(readOf(quiet(set(p.eager(read()))))).toEqual(p.eager(ids()));
+    // What is above the write is asked for what is above it: a projection that picks, a limit (whose count is the
+    // first plan run), an eager.
+    expect(plansOf(p.project(p.limit(p.eager(set(read())), 3), [ID]))[1]).toEqual(ids());
+    // A projection that computes reads what its expressions read, whatever is read of what it gives.
+    expect(readOf(quiet(p.project(set(read()), [p.call('add', [ID, p.lit(1)], 'int')])))).toEqual(ids());
+    // A projection that picks reads what is read of its rows: here the id, which it gives second.
+    expect(readOf(p.project(p.project(set(read()), [PROPS, ID]), [p.col(0, 1, 'int')]))).toEqual(ids());
+  });
+
+  it('is the column where the write, or what is above it, reads it', () => {
+    const whole = read();
+    // A write at the statement's top: its rows are the statement's.
+    expect(readOf(set(whole))).toBe(whole);
+    // The value a write sets.
+    expect(readOf(quiet(set(whole, N)), [])).toBe(whole);
+    // A projection above the write that picks the props, and one that computes with them.
+    expect(readOf(p.project(set(whole), [PROPS]))).toBe(whole);
+    expect(readOf(quiet(p.project(set(whole), [N])))).toBe(whole);
+    // One that gives the props first, under one that picks its first column.
+    expect(readOf(p.project(p.project(set(whole), [PROPS, ID]), [p.col(0, 0, M)]))).toBe(whole);
+    // An expression that holds a plan may read any column of its row.
+    expect(readOf(quiet(set(whole, p.caseWhen([{ when: p.exists(one), then: p.param(0, 'any') }], 'any', p.lit(null, 'any')))))).toBe(whole);
+    // An operation above the write that is run as a plan over its rows is given them whole; so is a write that makes nodes.
+    expect(readOf(quiet(p.filter(set(whole), p.call('cmp_ge', [ID, p.lit(0)], 'bool'))))).toBe(whole);
+    expect(readOf(quiet(p.graphCreate('g', whole, [{ labels: [] }])), [])).toBe(whole);
+  });
+
+  it('is left where the read computes it, and where no projection of the read picks it', () => {
+    // An expression that fails still fails, though nothing reads what it gives.
+    const failing = p.project(scan(), [ID, p.call('raise_error', [p.lit('computed, though unread')], 'any')]);
+    expect(() => plansOf(quiet(set(failing)))).toThrow('computed, though unread');
+    // The column beside it is not picked; a parameter and a NULL are left as they are.
+    const sum = p.call('add', [ID, p.lit(1)], 'int');
+    expect(readOf(quiet(set(p.project(scan(), [ID, PROPS, sum, p.param(0, 'any'), p.lit(null)]))))).toEqual(p.project(scan(), [ID, NONE, sum, p.param(0, 'any'), p.lit(null)]));
+    // A scan gives its columns as they are, and so does what is under a filter.
+    const bare = scan();
+    expect(readOf(quiet(set(bare)))).toBe(bare);
+    const kept = p.filter(read(), p.call('cmp_ge', [ID, p.lit(0)], 'bool'));
+    expect(readOf(quiet(set(p.project(kept, [ID, PROPS]))))).toEqual(p.project(kept, [ID, NONE]));
+    // What a projection computes with is read: the projection under it gives it.
+    const n = p.project(read(), [ID, PROPS, N]);
+    expect(readOf(quiet(set(n)), [7])).toEqual(p.project(read(), [ID, NONE, N]));
+  });
+
+  it('is NULL where a projection under a limit or a sort picks it, and the sort still has its keys', () => {
+    // A limit passes rows on as they are: the projection over it and the one under it.
+    const first = (inner: PlanOp): PlanOp => p.project(p.limit(inner, 2), [ID, PROPS]);
+    expect(readOf(quiet(set(first(read()))))).toEqual(p.project(p.limit(ids(), 2), [ID, NONE]));
+    // A projection of a sort's first columns is one operation with the sort to the planner: it is left, and the
+    // projection under the sort picks the id it is sorted by, which nothing else reads.
+    const sorted = (inner: PlanExpr[]): PlanOp => p.project(p.sort(p.project(scan(), inner), by(2, true)), [ID, PROPS]);
+    expect(readOf(quiet(set(sorted([ID, PROPS, ID]))))).toEqual(sorted([ID, NONE, ID]));
+    // A projection of other columns of a sort: both it and the one under the sort.
+    const turned = (top: PlanExpr[], inner: PlanExpr[]): PlanOp => p.project(p.sort(p.project(scan(), inner), by(2, true)), top);
+    expect(readOf(quiet(p.graphSet('g', turned([p.col(0, 1, M), ID], [ID, PROPS, ID]), [{ node: p.col(0, 1, 'int'), kind: 'property', key: 'k', value: any(p.param(0, 'any')) }])))).toEqual(
+      turned([NONE, ID], [ID, NONE, ID]),
+    );
+    // A sort at the read's top.
+    expect(readOf(quiet(set(p.sort(read(), by(0, true)))))).toEqual(p.sort(ids(), by(0, true)));
+    // The first nodes of an order, as a language limits them: every projection on the way down.
+    const limited = (top: PlanExpr[], inner: PlanExpr[]): PlanOp => p.project(p.limit(p.project(p.sort(p.project(scan(), inner), by(2)), [ID, PROPS]), 3), top);
+    expect(readOf(quiet(set(p.eager(limited([ID, PROPS], [ID, PROPS, ID])))))).toEqual(p.eager(limited([ID, NONE], [ID, NONE, ID])));
+    // Under a projection whose expressions hold a plan, the rows are left whole.
+    const planned = p.caseWhen([{ when: p.exists(one), then: ID }], 'int', p.lit(null, 'int'));
+    expect(readOf(quiet(set(first(p.project(read(), [ID, PROPS, planned])))))).toEqual(p.project(p.limit(p.project(read(), [ID, NONE, planned]), 2), [ID, NONE]));
+    // A sort whose key holds a plan is left as it is, with what is under it.
+    const odd = p.sort(read(), [{ expr: p.caseWhen([{ when: p.exists(one), then: ID }], 'int', p.lit(null, 'int')), desc: false, nullsFirst: false, collation: 'binary' }]);
+    expect(readOf(quiet(set(odd)))).toBe(odd);
+  });
+
+  it('leaves the graph and the rows as the whole read does', () => {
+    const idsOf = (r: { rows: unknown[][] }): unknown[] => r.rows.map((x) => x[0]);
+    const keyed = (k: unknown): unknown[][] => [0, 1, 2, 3].map((i) => [i, { n: i, k }]);
+    const db = four();
+    // Every node gets the key, with the read's props left out and with them read.
+    expect(idsOf(write(db, p.project(set(read()), [ID]), [7]))).toEqual([0, 1, 2, 3]);
+    expect(nodes(db)).toEqual(keyed(7));
+    expect(write(db, set(read()), [8]).rows).toEqual(keyed(7));
+    expect(nodes(db)).toEqual(keyed(8));
+    // The last two nodes, as a language orders and limits them.
+    const last = p.project(p.limit(p.project(p.sort(p.project(scan(), [ID, PROPS, ID]), by(2, true)), [ID, PROPS]), 2), [ID, PROPS]);
+    expect(write(db, p.project(set(last), [ID]), [9]).rows).toEqual([[3], [2]]);
+    expect(nodes(db)).toEqual([...keyed(8).slice(0, 2), ...keyed(9).slice(2)]);
+    expect(write(db, set(last), [10]).rows).toEqual([[3, { n: 3, k: 9 }], [2, { n: 2, k: 9 }]]);
+    expect(nodes(db)).toEqual([...keyed(8).slice(0, 2), ...keyed(10).slice(2)]);
+    // A statement kept and run again reads with the one plan, which the engine compiles once.
+    const kept = db.preparePlan({ kind: 'write', plan: quiet(set(read())) } as PlanStatementInput);
+    const d = db as unknown as { internalPlan: (...a: unknown[]) => unknown };
+    const inner = d.internalPlan;
+    const run: unknown[] = [];
+    d.internalPlan = function (this: unknown, ...a: unknown[]): unknown {
+      run.push(a[0]);
+      return inner.apply(this, a);
+    };
+    try {
+      kept.result([1] as never);
+      kept.result([2] as never);
+    } finally {
+      delete (d as { internalPlan?: unknown }).internalPlan;
+    }
+    expect(run).toHaveLength(2);
+    expect(run[0]).toEqual(ids());
+    expect(run[1]).toBe(run[0]);
+    expect(nodes(db)).toEqual(keyed(2));
+    // Deleted with their props unread: the nodes are gone.
+    expect(write(db, quiet(p.graphDelete('g', read(), [{ node: ID }], { detach: true }))).graph).toEqual(counts({ nodesDeleted: 4 }));
+    expect(nodes(db)).toEqual([]);
+  });
+
+  it("copies a node's props out of the graph's index only for what reads them", () => {
+    const db = graph();
+    write(db, p.graphCreate('g', p.source('function', 'range', [p.lit(1), p.lit(50)], ['int']), [{ labels: ['Person'], props: map('n', any(p.col(0, 0, 'int'))) }]));
+    db.graphChecks = false;
+    // A label's nodes as a language reads them: the label index (node, label) joined with the node table (id, props).
+    const eq = (a: PlanExpr, b: PlanExpr): PlanExpr => p.call('cmp_eq', [a, b], 'bool');
+    const people = (): PlanOp =>
+      p.project(p.filter(p.join('cross', p.scan('g_labels', [0, 1]), p.scan('node', [0, 1])), p.and(eq(p.col(0, 1, 'text'), p.lit('Person')), eq(p.col(0, 2, 'int'), p.col(0, 0, 'int')))), [p.col(0, 2, 'int'), p.col(0, 3, M)]);
+    /** The first `n` of them, as a language limits them: a projection over the limit. */
+    const first = (n: number): PlanOp => p.project(p.limit(people(), n), [ID, PROPS]);
+    const gone = (input: PlanOp): PlanOp => quiet(p.graphDelete('g', p.eager(input), [{ node: ID }], { detach: true }));
+    let copies = 0;
+    const get = GraphProps.prototype.get;
+    GraphProps.prototype.get = function (this: GraphProps, rowid: number) {
+      copies++;
+      return get.call(this, rowid);
+    };
+    /** How many rows' props a statement copies out of the index's maps. */
+    const copied = (run: () => unknown): number => {
+      copies = 0;
+      run();
+      return copies;
+    };
+    try {
+      // A query that gives the props copies each row's; one that gives the ids copies none.
+      expect(copied(() => db.queryPlan(people()))).toBe(50);
+      expect(copied(() => db.queryPlan(p.project(people(), [ID])))).toBe(0);
+      // A key set on every person, and on the first ten: the write copies the props of each node it sets, and the
+      // read under it none.
+      expect(copied(() => write(db, quiet(set(p.eager(people()))), [1]))).toBe(50);
+      expect(copied(() => write(db, quiet(set(p.eager(first(10)))), [2]))).toBe(10);
+      // A statement that gives the rows it wrote reads their props too.
+      expect(copied(() => write(db, set(p.eager(first(10))), [3]))).toBe(20);
+      // Nothing reads the props of a node that is deleted.
+      expect(copied(() => write(db, gone(first(10))))).toBe(0);
+      expect(copied(() => write(db, gone(people())))).toBe(0);
+      expect(nodes(db)).toEqual([]);
+    } finally {
+      GraphProps.prototype.get = get;
+    }
   });
 });
 
