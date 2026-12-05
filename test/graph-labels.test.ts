@@ -105,6 +105,33 @@ describe('label sets', () => {
     l.add('A', 3);
     expect(between('A')).toEqual([3, 6_000]);
   });
+
+  it('say when they take more memory, and only then', () => {
+    let grown = 0;
+    const l = new GraphLabels(() => grown++);
+    let seed = 9;
+    const next = (n: number): number => {
+      seed = (Math.imul(seed, 1103515245) + 12345) & 0x7fffffff;
+      return seed % n;
+    };
+    // The steps after which the sets held more memory and had not said so, or had said so and held no more.
+    const wrong: number[] = [];
+    let bytes = 0;
+    let told = 0;
+    for (let i = 0; i < 20_000; i++) {
+      // Three labels over the ids of 40 pages: a page comes with the first node a label has in it, and stays.
+      const label = `L${next(3)}`;
+      const node = next(40 * 32_768);
+      if (next(4) === 0) l.remove(label, node);
+      else l.add(label, node);
+      const now = l.bytes();
+      if (grown > told !== now > bytes) wrong.push(i);
+      bytes = now;
+      told = grown;
+    }
+    expect(wrong).toEqual([]);
+    expect([grown, l.bytes()]).toEqual([3 * 40, 3 * 40 * 4096]);
+  });
 });
 
 describe('asking whether a node has a label', () => {

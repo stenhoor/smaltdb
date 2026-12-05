@@ -3,10 +3,10 @@
  * its cursor is among the open ones, which keep writes out; it checks whether its tables changed size; and its rows
  * are given in the form of their columns. Each is kept more cheaply than it was: these say it does what it did.
  */
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { Database, type RowCursor } from '../src/engine/database.js';
 import { plan as p } from '../src/engine/index.js';
-import type { ColumnDef } from '../src/engine/plan/schema.js';
+import type { ColumnDef, KeyDef } from '../src/engine/plan/schema.js';
 import { MemoryVfs } from '../src/engine/vfs/memory.js';
 
 /** 'ok', or the code of the error `f` throws. */
@@ -229,5 +229,154 @@ describe('rows are given in the form of their columns', () => {
     const q = db.prepare('SELECT v FROM t ORDER BY id').result();
     expect(q.rows).toEqual([[5], [6], [7]]);
     expect(Object.keys(q).sort()).toEqual(['columnTypes', 'columns', 'rows']);
+  });
+});
+
+/** The fields of a program (`Program` in database.ts), in the order every program has them. */
+const FIELDS = ['regCount', 'plan', 'exec', 'readonly', 'singleRowWrite', 'rowAssumptions', 'graphIndex', 'externals', 'rows', 'columns', 'columnTypes', 'bound', 'memory', 'language', 'nested', 'form', 'graphWrite', 'settles', 'searches'];
+
+describe("a statement's run asks for its program once and reads its rows without a cursor where they are all made at once", () => {
+  /**
+   * A table with a boolean, a date and a plain number. It is made by a plan, so the boolean is stored as one and a
+   * result gives it as `true` or `false`: a row in the form of its columns is not the row as it was made.
+   */
+  const things = (): Database => {
+    const db = Database.openMemory();
+    const col = (name: string, type: ColumnDef['type']): ColumnDef => ({ name, declaredType: type, type, notNull: false, collation: 'binary' });
+    const key: KeyDef = { kind: 'primaryKey', columns: [{ column: 0, desc: false, collation: 'binary' }], ofColumn: 0 };
+    const columns = [col('id', 'INTEGER'), col('ok', 'BOOLEAN'), col('day', 'DATE'), col('v', 'INTEGER')];
+    db.queryPlan({ kind: 'schema', op: { op: 'createTable', table: { name: 't', columns, keys: [key], checks: [], foreignKeys: [], storage: 'row' }, temp: false, ifNotExists: false } });
+    db.exec("INSERT INTO t(ok, day, v) VALUES (true, '2026-01-02', 1), (false, NULL, 2)");
+    return db;
+  };
+
+  /** What reading a statement's cursor to its end gives, put together as `result` gives it. */
+  const byCursor = (db: Database, sql: string, params?: unknown[]): Record<string, unknown> => {
+    const c = db.prepare(sql).cursor(params as never);
+    const rows: unknown[][] = [];
+    for (let row = c.next(); row !== null; row = c.next()) rows.push(row);
+    c.close();
+    return c.run === null ? { columns: c.columns, columnTypes: c.columnTypes, rows } : { columns: c.columns, columnTypes: c.columnTypes, rows, ...c.run };
+  };
+
+  it('the result of a write, a setting, a schema change and an explain is what its cursor gives, key for key', () => {
+    const statements: [sql: string, params?: unknown[]][] = [
+      // Writes: their counts, and with RETURNING their rows in the form of the columns.
+      ["INSERT INTO t(ok, day, v) VALUES (?, '2026-03-04', ?)", [true, 7]],
+      ["INSERT INTO t(ok, day, v) VALUES (false, '2026-05-06', 8), (true, NULL, 9) RETURNING id, ok, day, v"],
+      ['UPDATE t SET ok = NOT ok WHERE v > ? RETURNING ok, v', [1]],
+      ['UPDATE t SET v = v + 1'],
+      ['DELETE FROM t WHERE v = ? RETURNING id, ok, day', [3]],
+      ['DELETE FROM t WHERE v > 1000'],
+      // Statements that give rows made at once and write nothing, and ones that give none.
+      ['EXPLAIN QUERY PLAN SELECT ok FROM t WHERE id = 1'],
+      ['PRAGMA foreign_keys'],
+      ['PRAGMA foreign_keys = ON'],
+      ['BEGIN'],
+      ['INSERT INTO t(v) VALUES (50) RETURNING id, v'],
+      ['COMMIT'],
+      ['CREATE TABLE u(a INT)'],
+      ['CREATE INDEX t_v ON t(v)'],
+      ['ANALYZE'],
+      ['DROP TABLE u'],
+      // A query's rows come from its cursor either way.
+      ['SELECT id, ok, day, v FROM t ORDER BY id'],
+    ];
+    const a = things();
+    const b = things();
+    for (const [sql, params] of statements) {
+      const result = a.prepare(sql).result(params as never);
+      const want = byCursor(b, sql, params);
+      expect(result, sql).toEqual(want);
+      expect(Object.keys(result), sql).toEqual(Object.keys(want));
+    }
+    // A boolean is given as a result gives it, not as the row was made.
+    const returned = a.prepare('UPDATE t SET v = v WHERE id = 1 RETURNING ok, day').result();
+    expect([returned.columnTypes, returned.rows]).toEqual([['bool', 'text'], [[true, '2026-01-02']]]);
+    expect(Object.keys(a.prepare('UPDATE t SET v = v WHERE id = 1 RETURNING ok').result())).toEqual(['columns', 'columnTypes', 'rows', 'changes', 'lastInsertRowid']);
+    expect(Object.keys(a.prepare('EXPLAIN QUERY PLAN SELECT 1').result())).toEqual(['columns', 'columnTypes', 'rows']);
+  });
+
+  it('the rows of a result are its own: changing them changes no later run', () => {
+    const db = things();
+    const st = db.prepare('EXPLAIN QUERY PLAN SELECT ok FROM t WHERE id = 1');
+    const first = st.result();
+    const copy = structuredClone(first.rows);
+    first.rows.length = 0;
+    expect(st.result().rows).toEqual(copy);
+  });
+
+  it('every statement runs a program with the same fields, in one order', () => {
+    const db = things();
+    const fields = (st: { prog(): object }): string[] => Object.keys(st.prog());
+    const texts = [
+      'SELECT v FROM t',
+      'INSERT INTO t(v) VALUES (1)',
+      'INSERT INTO t(v) VALUES (1) RETURNING id',
+      'UPDATE t SET v = 2',
+      'DELETE FROM t',
+      'CREATE TABLE u(a INT)',
+      'EXPLAIN QUERY PLAN SELECT 1',
+      'EXPLAIN ANALYZE SELECT 1',
+      'PRAGMA foreign_keys',
+      'PRAGMA foreign_keys = ON',
+      'BEGIN',
+      'ANALYZE',
+    ];
+    const first = fields(db.prepare(texts[0]!));
+    expect([...first].sort()).toEqual([...FIELDS].sort());
+    for (const text of texts) expect(fields(db.prepare(text)), text).toEqual(first);
+    // Statements given as plans, and with what a statement adds to its program set (`compile`).
+    expect(fields(db.preparePlan({ kind: 'query', plan: p.scan('t', [0, 3]) }))).toEqual(first);
+    expect(fields(db.preparePlan({ kind: 'write', plan: p.append('t', p.values([[p.param(0, 'int')]], ['int']), [3]) }))).toEqual(first);
+    // A run adds no field: how a program's rows are given is kept on it at its first run.
+    for (const text of ['SELECT ok FROM t', 'INSERT INTO t(v) VALUES (1) RETURNING ok', 'EXPLAIN QUERY PLAN SELECT 1', 'PRAGMA foreign_keys', 'BEGIN']) {
+      const st = db.prepare(text);
+      st.result();
+      expect(fields(st), text).toEqual(first);
+    }
+  });
+
+  it('every program that runs is laid out the same: a statement of any kind, and the parts and the merge of a parallel query', async () => {
+    const db = await Database.open(new MemoryVfs(), 'db');
+    db.exec('CREATE TABLE t(id INTEGER PRIMARY KEY, v INT)');
+    db.exec('WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 5000) INSERT INTO t SELECT i, i % 7 FROM n');
+    const execute = vi.spyOn(db, 'execute');
+    try {
+      for (const sql of ['SELECT v FROM t WHERE id = 1', 'INSERT INTO t(v) VALUES (1)', 'UPDATE t SET v = 2 WHERE id = 1 RETURNING v', 'PRAGMA foreign_keys', 'BEGIN', 'COMMIT', 'EXPLAIN QUERY PLAN SELECT 1', 'CREATE TABLE u(a INT)']) db.query(sql);
+      const statements = execute.mock.calls.length;
+      expect(statements).toBeGreaterThanOrEqual(8);
+      expect(db.queryMorsels('SELECT v, count(*) FROM t GROUP BY v', undefined, 2)?.rows.length).toBe(7);
+      const programs = execute.mock.calls.map(([program]) => program);
+      expect([...new Set(programs.map((program) => Object.keys(program).join(' ')))]).toEqual([FIELDS.join(' ')]);
+      // The parts of the parallel query, and its merge, are programs of plans: bound to no statement.
+      expect(programs.slice(statements).filter((program) => program.bound === undefined && program.plan !== undefined).length).toBeGreaterThanOrEqual(3);
+    } finally {
+      execute.mockRestore();
+    }
+  });
+
+  it('a run asks for its program once', () => {
+    const db = things();
+    // The check of a graph index's rows runs the statement again: off, so only the run itself asks.
+    db.graphChecks = false;
+    /** How often `run` asks the statement for its program. */
+    const asks = (sql: string, run: (st: ReturnType<Database['prepare']>) => unknown): number => {
+      const st = db.prepare(sql);
+      st.result();
+      const progFor = st.progFor.bind(st);
+      let n = 0;
+      st.progFor = (params) => {
+        n++;
+        return progFor(params);
+      };
+      run(st);
+      return n;
+    };
+    const read = 'SELECT v FROM t WHERE id = 1';
+    const write = 'UPDATE t SET v = v + 1 WHERE id = 1';
+    expect([asks(read, (st) => st.all()), asks(read, (st) => st.result()), asks(read, (st) => st.run()), asks(read, (st) => st.cursor().close())]).toEqual([1, 1, 1, 1]);
+    expect([asks(write, (st) => st.run()), asks(write, (st) => st.result()), asks(write, (st) => st.all()), asks(write, (st) => st.cursor().close())]).toEqual([1, 1, 1, 1]);
+    expect(db.query('SELECT v FROM t WHERE id = 1').rows).toEqual([[1 + 2 * 4]]);
   });
 });

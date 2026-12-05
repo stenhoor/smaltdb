@@ -47,6 +47,8 @@ const one = p.values([[]], []);
 const node = p.graphCreate('g', one, [{ labels: [] }]);
 /** Two new nodes and a relationship from the first to the second: their ids, and the relationship's rowid. */
 const pair = p.graphCreate('g', one, [{ labels: [] }, { labels: [] }], [{ type: 'KNOWS', start: { node: 0 }, end: { node: 1 } }]);
+/** A relationship between two nodes there are, and no new node: its rowid. */
+const link = (start: number, end: number): PlanOp => p.graphCreate('g', one, [], [{ type: 'KNOWS', start: { id: p.lit(start) }, end: { id: p.lit(end) } }]);
 const ids = (db: Database, table: string, column = 'id'): unknown[] => db.query(`SELECT ${column} FROM ${table} ORDER BY 1`).rows.map((r) => r[0]);
 
 describe.each(WAYS)("a graph's next ids, where %s", (_way, open) => {
@@ -98,6 +100,18 @@ describe.each(WAYS)("a graph's next ids, where %s", (_way, open) => {
     // each is read from its own tables.
     expect(write(db, node)).toEqual([[9]]);
     expect(write(db, pair)).toEqual([[10, 11, 31]]);
+  });
+
+  it('are read for the nodes where only the relationships were read since a page was changed', () => {
+    const db = open();
+    expect(write(db, pair)).toEqual([[0, 1, 0]]);
+    // A row in the node table by another statement: a page was changed.
+    db.exec('INSERT INTO node (id) VALUES (40)');
+    // The relationships' rowids are asked for first, by a statement that makes no node, and the nodes' ids after
+    // them with no page changed in between: each is read from its own tables.
+    expect(write(db, link(0, 1))).toEqual([[1]]);
+    expect(write(db, node)).toEqual([[41]]);
+    expect([ids(db, 'node'), ids(db, 'knows', 'rowid')]).toEqual([[0, 1, 40, 41], [0, 1]]);
   });
 });
 

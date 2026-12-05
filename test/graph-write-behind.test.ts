@@ -6,7 +6,7 @@
  * Every test's database has `graphChecks` off where it leaves rows ahead of the tables: with it on (as in every other
  * test, `test/setup-sql.ts`) each statement that writes ends by writing the tables and comparing the index with them.
  */
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import * as client from '../src/client/index.js';
 import { Database, type DatabaseOptions } from '../src/engine/database.js';
 import { plan as p } from '../src/engine/index.js';
@@ -14,6 +14,7 @@ import type { PlanExpr } from '../src/engine/plan/expr.js';
 import type { PlanOp } from '../src/engine/plan/ops.js';
 import type { PlanStatementInput } from '../src/engine/plan/statement.js';
 import { EngineServer } from '../src/engine/server.js';
+import { GraphIndex } from '../src/engine/exec/graph-index.js';
 import { PENDING_READ } from '../src/engine/exec/graph-pending.js';
 import type { Request, Response } from '../src/shared/protocol.js';
 
@@ -946,6 +947,138 @@ describe('where they do not land in the index', () => {
     expect(pending(db).count).toBe(0);
     expect(db.query('SELECT count(*), min(id), max(id) FROM node').rows).toEqual([[3006, 0, 3005]]);
     expect(db.query(`SELECT count(*) FROM g_labels`).rows).toEqual([[3006]]);
+  });
+
+  it('rows made one a statement: whichever part of the index takes it over its limit, that statement writes its rows', () => {
+    // After a statement that writes a graph into its index, the sizes of the index's parts are added up only when one
+    // of them said that it took more memory. Each time one does, here, is tried as the one that takes the index over.
+    const state = (db: Database) => db.graphIndexState.state()[0]!;
+    const setup = p.graphCreate('g', numbers(9000), [{ labels: ['Person'], props: map('i', id) }]);
+    const rel = (a: number, b: number): PlanOp => p.graphCreate('g', one, [], [{ type: 'KNOWS', start: { id: p.lit(a) }, end: { id: p.lit(b) } }]);
+    const steps: PlanOp[] = [
+      // A label of the graph that no node had: the first page of its set.
+      p.graphCreate('g', one, [{ labels: ['City'] }]),
+      // Props that do not fit the property maps' buffer: a larger one, for the first of them at least.
+      ...[0, 1, 2, 3].map(() => p.graphCreate('g', one, [{ labels: [], props: map('text', p.lit('x'.repeat(60_000))) }])),
+      // Relationships. The first takes memory in both lists and in its table's maps; then a start node, and an end
+      // node, on a page of heads the lists do not have yet: one list each time.
+      rel(0, 1),
+      rel(0, 5000),
+      rel(5000, 0),
+      rel(1, 8500),
+      rel(8500, 1),
+      rel(2, 3),
+    ];
+    const made = (limit?: number): Database => {
+      const db = graph(limit === undefined ? {} : { graphIndexMem: limit });
+      write(db, setup);
+      return db;
+    };
+    // With room for it all: the index's size after each statement.
+    const roomy = made();
+    const sizes = [state(roomy).bytes];
+    for (const step of steps) {
+      write(roomy, step);
+      sizes.push(state(roomy).bytes);
+    }
+    // Nothing was written to the tables on the way: each statement's rows are in the index alone.
+    expect([pending(roomy).count, pending(roomy).settles]).toEqual([18_000 + 2 + 4 + 6, 0]);
+    const grew = steps.map((_, k) => k).filter((k) => sizes[k + 1]! > sizes[k]!);
+    // The label, the first of the props, the first relationship, and the four that take a page of heads.
+    expect(grew).toEqual(expect.arrayContaining([0, 1, 5, 6, 7, 8, 9]));
+    expect(grew).not.toContain(10);
+    const want = tables(roomy);
+    for (const k of grew) {
+      // Room for the index as it was before statement k, and not as it is after it.
+      const limit = sizes[k + 1]! - 1;
+      const db = made(limit);
+      for (let i = 0; i < k; i++) write(db, steps[i]!);
+      expect([pending(db).count >= 18_000, pending(db).settles], `before statement ${k}`).toEqual([true, 0]);
+      write(db, steps[k]!);
+      expect([pending(db).count, state(db).bytes <= limit], `statement ${k}`).toEqual([0, true]);
+      for (let i = k + 1; i < steps.length; i++) write(db, steps[i]!);
+      expect(tables(db), `statement ${k}`).toEqual(want);
+      // With room for exactly what the index then takes, it is not over its limit: the rows stay in it.
+      const fits = made(limit + 1);
+      for (let i = 0; i <= k; i++) write(fits, steps[i]!);
+      expect([pending(fits).count > 18_000, pending(fits).settles, state(fits).bytes], `statement ${k}, at the limit`).toEqual([true, 0, limit + 1]);
+    }
+  });
+
+  it("the sizes of an index's parts are added up after a statement only when a part took more memory", () => {
+    const db = graph();
+    write(db, p.graphCreate('g', numbers(50), [{ labels: ['Person'], props: map('i', id) }]));
+    const node = db.preparePlan({ kind: 'write', plan: p.graphCreate('g', one, [{ labels: ['Person'], props: map('i', p.param(0, 'int')) }]) });
+    const large = db.preparePlan({ kind: 'write', plan: p.graphCreate('g', one, [{ labels: [], props: map('text', p.param(0, 'text')) }]) });
+    node.run([0]);
+    const sums = vi.spyOn(GraphIndex.prototype, 'bytes');
+    try {
+      // Nodes that fit the pages and the buffer the index has: nothing is added up.
+      for (let i = 1; i <= 50; i++) node.run([i]);
+      expect(sums).toHaveBeenCalledTimes(0);
+      // One whose props need a larger buffer: the maps ask when they grow, and the statement's end asks once.
+      large.run(['x'.repeat(20_000)]);
+      const asked = sums.mock.calls.length;
+      expect(asked).toBeGreaterThan(0);
+      // Found under the limit, it is not added up again.
+      for (let i = 51; i <= 60; i++) node.run([i]);
+      expect(sums).toHaveBeenCalledTimes(asked);
+    } finally {
+      sums.mockRestore();
+    }
+    expect(pending(db).count).toBeGreaterThan(200);
+    expect(db.query('SELECT count(*) FROM node').rows).toEqual([[112]]);
+  });
+
+  it('the statement that writes the tables is a program laid out as any other', () => {
+    const db = graph();
+    const execute = vi.spyOn(db, 'execute');
+    try {
+      write(db, p.graphCreate('g', one, [{ labels: ['Person'] }]));
+      expect(pending(db).count).toBeGreaterThan(0);
+      // A read of the node table from its B+tree: the tables are written first, by a statement of the engine's own.
+      expect(db.query('SELECT count(*) FROM node').rows).toEqual([[1]]);
+      expect(pending(db).settles).toBe(1);
+      const programs = execute.mock.calls.map(([program]) => program);
+      // It has no plan and makes no rows; the write and the query are statements' programs.
+      expect(programs.filter((program) => !program.plan && !program.exec && !program.rows).length).toBe(1);
+      expect(programs.length).toBeGreaterThanOrEqual(3);
+      expect([...new Set(programs.map((program) => Object.keys(program).join(' ')))]).toEqual([Object.keys(db.prepare('SELECT 1').prog()).join(' ')]);
+    } finally {
+      execute.mockRestore();
+    }
+  });
+
+  it('a statement that writes a graph asks for its program once a run, and its result is what its cursor gives', () => {
+    const create = { kind: 'write', plan: p.graphCreate('g', one, [{ labels: ['Person'], props: map('i', p.param(0, 'int')) }]) } as PlanStatementInput;
+    const a = graph();
+    const b = graph();
+    const st = a.preparePlan(create);
+    st.run([0]);
+    b.preparePlan(create).run([0]);
+    expect(a.behind).toBe(true);
+    // The rows of a run are behind in the index: the run that writes more asks for its program once.
+    const progFor = st.progFor.bind(st);
+    let asks = 0;
+    st.progFor = (params) => {
+      asks++;
+      return progFor(params);
+    };
+    st.run([1]);
+    const result = st.result([2]);
+    expect(asks).toBe(2);
+    // The same statements, read through a cursor.
+    const other = b.preparePlan(create);
+    other.run([1]);
+    const c = other.cursor([2]);
+    const rows: unknown[][] = [];
+    for (let row = c.next(); row !== null; row = c.next()) rows.push(row);
+    c.close();
+    const want = { columns: c.columns, columnTypes: c.columnTypes, rows, ...c.run };
+    expect(result).toEqual(want);
+    expect(Object.keys(result)).toEqual(['columns', 'columnTypes', 'rows', 'changes', 'lastInsertRowid', 'graph']);
+    expect(result.graph).toMatchObject({ nodesCreated: 1 });
+    expect(nodes(a)).toEqual(nodes(b));
   });
 });
 

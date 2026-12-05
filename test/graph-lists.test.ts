@@ -166,4 +166,34 @@ describe('graph lists', () => {
     // A page of heads per stretch of ids in use, not a table up to the largest id.
     expect(lists.bytes()).toBeLessThan(4 * 1024 * 1024);
   });
+
+  it('say when they take more memory, and only then', () => {
+    let grown = 0;
+    const lists = new GraphLists(() => grown++);
+    const rnd = random(5);
+    const added: [number, Entry][] = [];
+    // The entries after which the lists held more memory and had not said so, or had said so and held no more.
+    const wrong: number[] = [];
+    let bytes = 0;
+    let told = 0;
+    for (let i = 0; i < 60_000; i++) {
+      // Node 1 is a hub whose list becomes a directory, and a larger one again and again; the others lie over many
+      // pages of heads, and the blocks of them all over several slabs.
+      const node = rnd(3) === 0 ? 1 : rnd(200_000);
+      const e: Entry = [rnd(3), rnd(5_000), i];
+      lists.add(node, ...e);
+      added.push([node, e]);
+      const now = lists.bytes();
+      if (grown > told !== now > bytes) wrong.push(i);
+      bytes = now;
+      told = grown;
+    }
+    expect(wrong).toEqual([]);
+    // Slabs, pages of heads (one for every 4,096 ids in use, of 200,000) and the hub's directory, made and made larger.
+    expect(grown).toBeGreaterThan(49 + 5);
+    // Taking entries away takes no memory.
+    for (const [node, e] of added) lists.remove(node, ...e);
+    expect([lists.entries, grown]).toEqual([0, told]);
+    expect(lists.bytes()).toBeLessThanOrEqual(bytes);
+  });
 });
