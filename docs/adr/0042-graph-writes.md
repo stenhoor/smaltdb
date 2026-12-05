@@ -831,6 +831,7 @@ bar is 1.00x). A range is the lowest and the highest of a series' turns, `main` 
 | A write's expressions over its row are compiled as expressions, with no plan run | [#314](https://github.com/stenhoor/smaltdb/pull/314) | Creating 1 node, statements that differ: 0.84x to 0.91x and 0.71x to 0.75x with a parameter, 1.05x to 1.09x and 0.91x to 0.96x with a literal |
 | A log whose every entry is of a row that is gone again is emptied with none of it read | [#315](https://github.com/stenhoor/smaltdb/pull/315) | Deleting 1,000 nodes alone, twelve turns each way, the medians: 1.04x and 0.91x with the same text, 1.12x and 0.98x with a parameter, 1.08x and 0.93x with a literal |
 | A label's nodes and their rows are read in one walk of the label's set | [#316](https://github.com/stenhoor/smaltdb/pull/316) | Deleting 1,000 nodes, statements that differ: 0.94x to 1.12x and 0.80x to 0.89x with a parameter, 0.94x to 1.13x and 0.76x to 0.90x with a literal |
+| A write's read gives NULL for the columns nothing reads | [#318](https://github.com/stenhoor/smaltdb/pull/318) | Statements with a parameter that differs: setting 1,000 properties 0.94x to 1.00x and 0.86x to 0.90x, deleting 1,000 nodes 0.77x to 0.85x and 0.73x to 0.76x, setting 1 property by name 0.56x to 0.63x and 0.45x to 0.52x |
 
 1. **The log's entries are made by a constructor** (`exec/graph-pending.ts`, `Entry`). An entry of the log of rows the
    index holds ahead of the tables was an object written out where it is logged. In smaltcy's benchmark of statements
@@ -1185,3 +1186,68 @@ bar is 1.00x). A range is the lowest and the highest of a series' turns, `main` 
     statement 374 to 783 and 383 to 434), and what is left is in the write. No line was over the bar in every turn,
     on `main` or with the change; four had turns on both sides of it with the change (setting 1,000 properties,
     all three ways, and deleting 1,000 nodes with the same text), and six on `main`.
+
+12. **A write's read gives NULL for the columns nothing reads** (`exec/graph-write.ts`, `unread`). A statement that
+    writes a graph runs its read as a query and its writes on the query's rows. A node is two columns to the
+    query, its id and its props, and a write names the node by its id: `MATCH (p:Person) WITH p LIMIT 1000 SET
+    p.bench = …` reads 1,000 ids and 1,000 props, and its write reads each node's props in the graph's index
+    itself, by the id. The props the query gave were read by nothing, and each was a copy out of the index's maps
+    (`GraphProps.get`). Counted on `main`, the statement made 2,000 copies from its second run on, 1,000 of them
+    in its query, and `MATCH (n:Bench {batch: $batch}) DETACH DELETE n` on 1,000 nodes made 1,000, all in its
+    query. In a profile of the benchmark's 200 timed statements that set 1,000 properties with a literal that
+    differs, `get` had 16% of the samples.
+
+    The write's stages now say which columns of their rows are read. A set's items and a delete's targets name the
+    ones they read; a projection that only picks passes on the ones picked for what is read of its rows, one that
+    computes reads what its expressions name, and a limit and an `eager` pass on what is read of theirs. The query
+    under them is run with a NULL of the column's type where a projection only picks a column that nothing reads:
+    the projection at its top, and those that give it its rows through a limit, a sort (which reads its keys) or
+    an `eager`. A plan reads from its tables the columns its top reads, so the props are read no more, and the
+    scan of change 11 makes no copy of them. An expression that computes is left as it is (one that fails would
+    not fail any more). So are a projection that gives a sort's first columns (the planner runs the two as one
+    operation; what is under the sort is looked at), a query with a nested plan among the expressions looked at,
+    and the input of any other operation (a create, a merge, an aggregate), which is read whole. The planner is
+    not changed. Counted with the change: 1,000 copies for the set, the write's own, and none for the delete.
+
+    Measured with `main` at `0c9ae06` and smaltcy's `main` (`54dedc2`), four turns each way for the statements
+    that differ and for the writes with the same text, three for the reads:
+
+    | Statement | `main` | The change | smaltdb's own time (ms), `main` and the change |
+    |---|---|---|---|
+    | Setting 1,000 properties, a parameter that differs | 0.94x to 1.00x | 0.86x to 0.90x | 0.673 to 0.822, 0.680 to 0.949 |
+    | Setting 1,000 properties, a literal that differs | 0.98x to 1.06x | 0.93x to 0.99x | 0.796 to 1.20, 0.668 to 0.961 |
+    | Setting 1,000 properties, the same text every run | 0.75x to 0.92x | 0.64x to 0.82x | 0.523 to 0.535, 0.472 to 0.497 |
+    | Deleting 1,000 nodes, a parameter that differs | 0.77x to 0.85x | 0.73x to 0.76x | 0.588 to 0.849, 0.703 to 0.800 |
+    | Deleting 1,000 nodes, a literal that differs | 0.79x to 0.83x | 0.75x to 0.81x | 0.562 to 0.702, 0.572 to 0.780 |
+    | Deleting 1,000 nodes, the same text every run | 0.90x to 1.02x | 0.83x to 0.96x | 0.476 to 0.513, 0.439 to 0.481 |
+    | Setting 1 property by name, a parameter that differs | 0.56x to 0.63x | 0.45x to 0.52x | 0.011 to 0.019, 0.009 to 0.014 |
+    | Setting 1 property by name, a literal that differs | 0.71x to 0.82x | 0.64x to 0.74x | 0.017 to 0.030, 0.017 to 0.025 |
+
+    A ratio is taken within a run, where both engines have the machine as it is then. smaltdb's own times move
+    with the machine from run to run, as smaltcy's do (setting 1,000 properties with a parameter: 0.799 to 1.09 ms
+    over the eight runs).
+
+    Of the series' 74 lines four had ranges apart: three lower (setting 1,000 properties, deleting 1,000 nodes and
+    setting 1 property by name, each with a parameter) and a read higher by a hundredth (a small label's nodes with
+    the same text: 0.36x in every turn on `main` and 0.37x in every turn with the change, 3 microseconds of
+    smaltdb's time both ways), which runs none of the changed code. No line was over the bar in every turn, on
+    `main` or with the change. Three had a turn at or over it on `main` (setting 1,000 properties with a parameter
+    and with a literal, deleting 1,000 nodes with the same text) and none of the three with the change. Two others
+    had one with the change, in one turn of four each: creating 1 node with a literal that differs (0.94x to 0.99x
+    on `main`, 0.91x to 1.10x with the change) and merging an existing node with one (0.82x to 0.91x and 0.80x to
+    1.10x).
+
+    Those two turns are not the change's, as far as was found. Neither statement has a read the change touches:
+    of the change they run the making of two empty sets of columns. Run alone, 2,000 timed statements a run and
+    eight turns each way, they read the same on `main` and with the change: creating 1 node 0.78x to 0.81x and
+    0.76x to 0.84x, merging an existing node 0.72x to 0.77x and 0.70x to 0.75x. In the whole benchmark V8's traces
+    have the same bailouts in the case of creating 1 node on `main` and with the change (eight runs each way), and
+    none of the changed functions among those it compiles while the case runs; the garbage collector does no
+    marking then (six runs each way). And over more runs the turns over the bar come on `main` as well. With the
+    series' four turns, eight more of the whole benchmark and twenty of it cut off after the case, creating 1 node
+    with a literal read 1.00x or more in 5 of 32 runs on `main` (0.88x to 1.14x; the median of the twenty 0.93x)
+    and in 5 of 32 with the change (0.88x to 1.11x; the median 0.93x). Merging an existing node with a literal
+    read 1.10x in that one turn of twelve with the change and 0.62x to 0.98x in the other eleven (`main`: 0.75x to
+    0.91x in twelve). So creating 1 node with a literal is at the bar on `main` once enough runs are taken: its
+    median is under it, and about one run in six is not. What makes a run read high was not found: found, not
+    fixed here.
